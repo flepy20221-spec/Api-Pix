@@ -63,14 +63,14 @@ class ClientHeadersTest(unittest.TestCase):
         self.assertTrue(core.DEVICE_FINGERPRINT["userAgent"].startswith("Mozilla/5.0"))
         self.assertEqual(core.DEVICE_FINGERPRINT["userAgent"], core.USER_AGENT.split(" ", 1)[1])
 
-    def test_startup_403_does_not_blame_key_or_reach_payment(self):
+    def test_wallet_403_does_not_blame_key_or_reach_payment(self):
         response = requests.Response()
         response.status_code = 403
         response._content = b'PRIVATE-PROVIDER-CONTENT'
         error = requests.HTTPError("PRIVATE-PROVIDER-CONTENT", response=response)
         with patch.dict(os.environ, {"PIX_API_TOKEN": "test-service-token"}), \
              patch.object(core, "_ensure_auth"), \
-             patch.object(core, "get_startup", side_effect=error), \
+             patch.object(core, "get_pins", side_effect=error), \
              patch.object(core, "post_pix_payment_by_key") as lookup, \
              patch.object(core, "execute_purchase") as purchase:
             result = TestClient(app).post(
@@ -85,6 +85,38 @@ class ClientHeadersTest(unittest.TestCase):
         self.assertNotIn("chave", detail["message"].lower())
         self.assertNotIn("PRIVATE-PROVIDER-CONTENT", result.text)
         lookup.assert_not_called()
+        purchase.assert_not_called()
+
+    def test_payment_uses_pix_authentication_without_mobile_bootstrap(self):
+        from unittest.mock import call
+
+        with patch.object(core, "_ensure_auth"), \
+             patch.object(core, "get_startup", side_effect=AssertionError("Unused app bootstrap")) as startup, \
+             patch.object(core, "get_pins", return_value={"statusCode": 0}) as pins, \
+             patch.object(core, "get_pix_participants", return_value=[]), \
+             patch.object(core, "post_pix_payment_by_key", return_value={"id": "test-pix"}), \
+             patch.object(core, "create_shopping_cart", return_value={"id": "test-cart"}), \
+             patch.object(core, "set_payment_method", return_value={}), \
+             patch.object(core, "post_sr_session", return_value={}), \
+             patch.object(core, "execute_purchase", return_value={"runId": "test-run"}) as purchase, \
+             patch.object(core, "poll_status", return_value={"done": True, "body": {"status": 101}}):
+            result = core.fluxo_pix_por_chave("EMAIL", "person@example.com", "0.01")
+        startup.assert_not_called()
+        self.assertEqual(pins.call_args_list, [call(), call(pin=core.PIN_CODE)])
+        purchase.assert_called_once_with("test-cart", pin=core.PIN_CODE)
+        self.assertEqual(result["result"]["status"], 101)
+
+    def test_invalid_pin_still_stops_before_any_purchase(self):
+        with patch.object(core, "_ensure_auth"), \
+             patch.object(core, "get_pins", side_effect=[{"statusCode": 0}, {"statusCode": 1}]), \
+             patch.object(core, "get_pix_participants", return_value=[]), \
+             patch.object(core, "post_pix_payment_by_key", return_value={"id": "test-pix"}), \
+             patch.object(core, "create_shopping_cart", return_value={"id": "test-cart"}), \
+             patch.object(core, "set_payment_method", return_value={}), \
+             patch.object(core, "execute_purchase") as purchase:
+            with self.assertRaises(core.PixPreparationError) as raised:
+                core.fluxo_pix_por_chave("EMAIL", "person@example.com", "0.01")
+        self.assertEqual(raised.exception.stage, "pin_verification")
         purchase.assert_not_called()
 
 

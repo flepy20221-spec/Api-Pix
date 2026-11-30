@@ -635,8 +635,8 @@ def fluxo_pix_por_chave(
         stage = "authentication"
         _ensure_auth()
 
-        stage = "startup"
-        get_startup()
+        # Mobile UI bootstrap is unused by PIX and can be denied to server IPs.
+        # Authenticate through the PIX/PIN endpoints before preparing a payment.
         stage = "pin_read"
         pins = get_pins()
         if pins.get("statusCode", -1) not in (-1, 0, None):
@@ -709,7 +709,6 @@ def fluxo_pix_por_contato(
     """Executa o fluxo completo de pagamento PIX por contato recente."""
     _ensure_auth()
 
-    get_startup()
     get_pins()
     get_pix_contact_overview()
     get_pix_keys()
