@@ -142,10 +142,11 @@ async def generic_error_handler(request: Request, exc: Exception):
 # ==============================================================================
 
 def _valid_service_token(presented: str) -> bool:
-    """Accept either wallet client without replacing the existing CashPix secret."""
+    """Accept each configured wallet client with its own service secret."""
     candidates = (
         os.getenv("PIX_API_TOKEN", "").strip(),
         os.getenv("COINPIX_PIX_API_TOKEN", "").strip(),
+        os.getenv("PUPUIA_PIX_API_TOKEN", "").strip(),
     )
     return bool(presented) and any(
         hmac.compare_digest(presented, candidate)
@@ -167,7 +168,8 @@ async def request_context_auth_and_logging(request: Request, call_next):
     if protected and request.method.upper() != "OPTIONS":
         expected = os.getenv("PIX_API_TOKEN", "").strip()
         coinpix_token = os.getenv("COINPIX_PIX_API_TOKEN", "").strip()
-        if not expected and not coinpix_token:
+        pupuia_token = os.getenv("PUPUIA_PIX_API_TOKEN", "").strip()
+        if not expected and not coinpix_token and not pupuia_token:
             response = JSONResponse(status_code=503, content={
                 "error": True,
                 "code": "api_token_not_configured",
@@ -232,3 +234,4 @@ def root():
 def health():
     """Endpoint de health check usado pelo Railway para verificar se a API está viva."""
     return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+
