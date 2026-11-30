@@ -123,6 +123,10 @@ session = _make_session()
 # RENOVAÇÃO AUTOMÁTICA DO BEARER TOKEN
 # ==============================================================================
 
+def _auto_renew_enabled() -> bool:
+    return os.getenv("RECARGA_AUTO_RENEW", "true").strip().lower() not in ("false", "0", "no", "off")
+
+
 def bearer_expirado() -> bool:
     return (time.time() * 1000) >= (_state["bearer_expires"] - 300_000)
 
@@ -134,6 +138,8 @@ def renovar_bearer_token() -> str:
     2. RecargaPay /users/login com google_access_token → novo Bearer Token
     Confirmado e testado em 2026-09-12. client_secret = client_id.
     """
+    if not _auto_renew_enabled():
+        raise RuntimeError("O access token está configurado para atualização manual.")
     log.info("[Auth] Renovando Bearer Token...")
 
     # Etapa 1: Google
@@ -200,13 +206,15 @@ def renovar_bearer_token() -> str:
 
 def _ensure_auth():
     """Garante que o Bearer Token está válido antes de qualquer chamada."""
+    if not _auto_renew_enabled():
+        return
     if bearer_expirado():
         log.warning("[Auth] Token expirado — renovando proativamente...")
         renovar_bearer_token()
 
 
 def _check_401(r: requests.Response):
-    if r.status_code == 401:
+    if r.status_code == 401 and _auto_renew_enabled():
         log.warning("[Auth] HTTP 401 — renovando token...")
         renovar_bearer_token()
 
@@ -214,7 +222,7 @@ def _check_401(r: requests.Response):
 def _request_with_auth_retry(send):
     """Repeat a pre-purchase request once after an expired bearer token."""
     response = send()
-    if response.status_code == 401:
+    if response.status_code == 401 and _auto_renew_enabled():
         log.warning("[Auth] HTTP 401 — renovando token e repetindo consulta...")
         renovar_bearer_token()
         response = send()
@@ -758,4 +766,5 @@ def fluxo_pix_por_contato(
         "result":         body,
         "timestamp":      datetime.utcnow().isoformat(),
     }
+
 

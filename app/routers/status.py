@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException
 
 from app.core import (
-    _state, bearer_expirado, renovar_bearer_token,
+    _state, bearer_expirado, renovar_bearer_token, _auto_renew_enabled,
     BEARER_TOKEN, BEARER_EXPIRES,
 )
 from app.models.schemas import StatusResponse, RenewResponse, TokenStatus
@@ -76,6 +76,10 @@ def get_status():
         ),
     ]
 
+    if not _auto_renew_enabled():
+        tokens = tokens[:1]
+        tokens[0].auto_renew = False
+
     return StatusResponse(
         healthy      = bearer_valid,
         bearer_token = _state["bearer_token"][:8] + "...",
@@ -104,6 +108,8 @@ def renew_token(force: bool = False):
     O token é renovado automaticamente quando expira, mas este endpoint
     permite forçar a renovação a qualquer momento.
     """
+    if not _auto_renew_enabled():
+        raise HTTPException(status_code=409, detail="O access token está em modo de atualização manual.")
     if not force and not bearer_expirado():
         remaining_h = max(0, _state["bearer_expires"] / 1000 - time.time()) / 3600
         return RenewResponse(
@@ -124,3 +130,4 @@ def renew_token(force: bool = False):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
