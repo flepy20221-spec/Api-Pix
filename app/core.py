@@ -1,6 +1,6 @@
 """
 RecargaPay Core — Lógica de autenticação e chamadas à API.
-Extraído e adaptado do script recargapay_api.py (v5.11.6).
+Extraído e adaptado do script recargapay_api.py (v5.11.37).
 """
 
 import hashlib
@@ -58,12 +58,16 @@ RECEIVER_PERSON_ID  = os.getenv("RECEIVER_PERSON_ID", "")
 RECEIVER_ACCOUNT_ID = os.getenv("RECEIVER_ACCOUNT_ID", "")
 
 BASE_URL   = "https://api.recarga.com"
-USER_AGENT = (
-    "RecargaPay/5.11.6.2401087 Mozilla/5.0 "
-    "(Linux; Android 14; motorola edge 30 neo Build/U1SSMS34.31-64-4-19; wv) "
+USER_AGENT = os.getenv("RECARGA_USER_AGENT", (
+    "RecargaPay/5.11.37.2401148 Mozilla/5.0 "
+    "(Linux; Android 12; moto g31 Build/S3RWBS32.125-29-2-4-3; wv) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
-    "Chrome/153.0.8010.36 Mobile Safari/537.36"
-)
+    "Chrome/105.0.5195.136 Mobile Safari/537.36"
+))
+APP_VERSION = os.getenv("RECARGA_APP_VERSION", "1148")
+BUILD_DATE = os.getenv("RECARGA_BUILD_DATE", "2026-11-27T15:50:34Z")
+THREEDS2_SDK_VERSION = os.getenv("RECARGA_THREEDS2_SDK_VERSION", "2.2.27")
+THREEDS2_RETURN_URL = os.getenv("RECARGA_THREEDS2_RETURN_URL", "recarga://adyen/3ds")
 
 # ==============================================================================
 # ESTADO GLOBAL DE AUTENTICAÇÃO (atualizado pelo re-login automático)
@@ -82,23 +86,32 @@ _state = {
 }
 
 
-def _make_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update({
+def _client_headers() -> dict:
+    """Shared app/device headers from the working Python capture."""
+    return {
         "accept":              "application/json",
         "cache-control":       "no-store",
         "content-type":        "application/json;charset=UTF-8",
         "x-client-id":         CLIENT_ID,
-        "x-app-version":       "1087",
-        "x-build-date":        "2026-09-10T20:01:43Z",
+        "x-app-version":       APP_VERSION,
+        "x-build-date":        BUILD_DATE,
         "cookie":              f"ab1={COOKIE_AB1}",
-        "authorization":       f"Bearer {_state['bearer_token']}",
-        "x-user":              USER_ID,
+        "x-threeds2-sdk-version": THREEDS2_SDK_VERSION,
+        "x-threeds2-return-url": THREEDS2_RETURN_URL,
         "x-limit-ad-tracking": "false",
         "x-advertisingid":     ADVERTISING_ID,
         "user-agent":          USER_AGENT,
-        "Accept-Encoding":     "gzip",
-        "Connection":          "Keep-Alive",
+        "Accept-Encoding":     "gzip, deflate",
+        "Connection":          "keep-alive",
+    }
+
+
+def _make_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update(_client_headers())
+    s.headers.update({
+        "authorization":       f"Bearer {_state['bearer_token']}",
+        "x-user":              USER_ID,
     })
     return s
 
@@ -159,20 +172,10 @@ def renovar_bearer_token() -> str:
             "device_ids":           device_ids_json,
         },
         headers={
-            "accept":              "application/json",
-            "cache-control":       "no-store",
-            "x-client-id":         CLIENT_ID,
-            "x-app-version":       "1087",
-            "x-build-date":        "2026-09-11T21:22:50Z",
-            "cookie":              f"ab1={COOKIE_AB1}",
+            **_client_headers(),
             "referer":             "https://recargapay.com.br/login/method",
             "x-screen":            "/login/method",
-            "x-limit-ad-tracking": "false",
-            "x-advertisingid":     ADVERTISING_ID,
-            "user-agent":          USER_AGENT,
-            "Content-Type":        "application/x-www-form-urlencoded;charset=UTF-8",
-            "Accept-Encoding":     "gzip",
-            "Connection":          "Keep-Alive",
+            "content-type":        "application/x-www-form-urlencoded;charset=UTF-8",
         },
         timeout=15,
     )
@@ -287,7 +290,7 @@ DEVICE_FINGERPRINT = {
     "screenHeight":   750,
     "screenWidth":    412,
     "timeZoneOffset": 3,
-    "userAgent":      USER_AGENT,
+    "userAgent":      USER_AGENT.split(" ", 1)[1] if USER_AGENT.startswith("RecargaPay/") else USER_AGENT,
 }
 
 # Erros de negócio do DICT
@@ -756,3 +759,4 @@ def fluxo_pix_por_contato(
         "result":         body,
         "timestamp":      datetime.utcnow().isoformat(),
     }
+

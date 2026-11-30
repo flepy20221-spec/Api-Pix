@@ -508,7 +508,8 @@ def pagar_por_chave(req: PixKeyRequest, request: Request):
             "A carteira PIX não conseguiu consultar a chave neste momento. "
             "Nenhum pagamento foi iniciado. Aguarde antes de tentar novamente."
             if e.stage == "recipient_lookup" and e.provider_status and e.provider_status >= 500
-            else "O pagamento não foi iniciado. Verifique a chave e a carteira PIX antes de tentar novamente."
+            else "A carteira PIX não conseguiu preparar o pagamento. Nenhum pagamento foi iniciado. "
+                 "Verifique a conexão e a autenticação da carteira antes de tentar novamente."
         )
         raise HTTPException(status_code=e.status_code, detail=_pix_failure_detail(
             request_id, retry_safe=True, code=e.code,
@@ -686,3 +687,4 @@ def lookup_key(key_type: str, key_value: str):
         })
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
