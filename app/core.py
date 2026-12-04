@@ -95,13 +95,15 @@ def _client_headers() -> dict:
         "x-app-version":       APP_VERSION,
         "x-build-date":        BUILD_DATE,
         "cookie":              f"ab1={COOKIE_AB1}",
+        "authorization":       f"Bearer {_state['bearer_token']}",
+        "x-user":              USER_ID,
         "x-threeds2-sdk-version": THREEDS2_SDK_VERSION,
         "x-threeds2-return-url": THREEDS2_RETURN_URL,
         "x-limit-ad-tracking": "false",
         "x-advertisingid":     ADVERTISING_ID,
         "user-agent":          USER_AGENT,
         "Accept-Encoding":     "gzip, deflate",
-        "Connection":          "keep-alive",
+        "Connection":          "Keep-Alive",
     }
 
 
@@ -833,4 +835,5 @@ def fluxo_pix_por_contato(
         "result":         body,
         "timestamp":      datetime.utcnow().isoformat(),
     }
+
 
