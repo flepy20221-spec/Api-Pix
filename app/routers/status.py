@@ -33,7 +33,7 @@ def get_status():
     tokens = [
         TokenStatus(
             component  = "Bearer Token (RecargaPay)",
-            status     = "ATIVO" if bearer_valid else ("PENDENTE" if not _state["bearer_token"] else "EXPIRANDO"),
+            status     = "ATIVO" if bearer_valid else ("PENDENTE" if not _state["bearer_token"] else "EXPIRADO"),
             valid      = bearer_valid,
             expires_in = f"~{int(remaining_h)}h {int((remaining_h % 1) * 60)}min",
             auto_renew = True,

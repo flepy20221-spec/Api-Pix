@@ -189,13 +189,57 @@ class GoogleRenewalTest(unittest.TestCase):
                 provider.assert_called_once()
                 self.assertEqual(provider.call_args.kwargs["headers"]["authorization"], "Bearer new-test-bearer")
 
-    def test_expiring_session_is_renewed_once_for_concurrent_requests(self):
-        core._state["bearer_expires"] = int((time.time() + 60) * 1000)
+    def test_expired_session_is_renewed_once_for_concurrent_requests(self):
+        core._state["bearer_expires"] = int((time.time() - 60) * 1000)
         with patch.object(core.requests, "post", side_effect=[self.google, self.login]) as auth:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(lambda _: core._ensure_auth(), range(20)))
         self.assertEqual(auth.call_count, 2)
         self.assertEqual(core._state["login_count"], 1)
+
+    def test_valid_session_is_reused_until_its_actual_expiration(self):
+        core._state["bearer_expires"] = int((time.time() + 60) * 1000)
+        with patch.object(core.requests, "post") as auth:
+            core._ensure_auth()
+        auth.assert_not_called()
+
+    def test_unknown_expiry_keeps_current_session_until_provider_refuses_it(self):
+        core._state["bearer_expires"] = 0
+        with patch.object(core.requests, "post") as auth:
+            core._ensure_auth()
+        auth.assert_not_called()
+
+    def test_proxy_is_attached_only_to_recarga_login(self):
+        from urllib.parse import urlsplit, unquote
+
+        with patch.object(core, "RECARGA_PROXY_HOST", "proxy.example.com"), \
+             patch.object(core, "RECARGA_PROXY_PORT", "823"), \
+             patch.object(core, "RECARGA_PROXY_USERNAME", "test@user"), \
+             patch.object(core, "RECARGA_PROXY_PASSWORD", "test:secret"), \
+             patch.object(core.requests, "post", side_effect=[self.google, self.login]) as auth:
+            core.renovar_bearer_token()
+        google, login = auth.call_args_list
+        self.assertNotIn("proxies", google.kwargs)
+        proxy = urlsplit(login.kwargs["proxies"]["https"])
+        self.assertEqual(proxy.hostname, "proxy.example.com")
+        self.assertEqual(proxy.port, 823)
+        self.assertEqual(unquote(proxy.username), "test@user")
+        self.assertEqual(unquote(proxy.password), "test:secret")
+        self.assertFalse(core.session.trust_env)
+        self.assertEqual(core.session.proxies, {})
+
+    def test_wallet_read_ignores_global_proxy_environment(self):
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://legacy-proxy.example.com:823", "ALL_PROXY": "http://legacy-proxy.example.com:823"}), \
+             patch.object(core.session, "send", return_value=response(200, {"walletOk": True})) as send:
+            core.get_balance()
+        self.assertEqual(dict(send.call_args.kwargs["proxies"]), {})
+        self.assertTrue(send.call_args.kwargs["verify"])
+
+    def test_proxy_connection_error_never_exposes_credentials(self):
+        with patch.object(core.requests, "post", side_effect=[self.google, requests.exceptions.ProxyError("http://test-user:PRIVATE-PROXY-SECRET@proxy.example.com:823")]):
+            with self.assertRaisesRegex(RuntimeError, "proxy no login RecargaPay") as error:
+                core.renovar_bearer_token()
+        self.assertNotIn("PRIVATE-PROXY-SECRET", str(error.exception))
 
     def test_failed_login_preserves_previous_recarga_session(self):
         with patch.object(core.requests, "post", side_effect=[self.google, response(403, {})]):

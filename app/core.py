@@ -13,6 +13,7 @@ import re
 from threading import RLock
 from datetime import datetime
 from typing import Optional
+from urllib.parse import quote
 
 from app.utils.pix_keys import normalize_pix_key_value
 
@@ -40,6 +41,12 @@ GEO_LON        = float(os.getenv("GEO_LON", "0"))
 GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_REFRESH_TOKEN = os.getenv("GOOGLE_REFRESH_TOKEN", "")
 LOGIN_CPF            = os.getenv("LOGIN_CPF", "")
+
+# Proxy exclusivo do login/re-login RecargaPay.
+RECARGA_PROXY_HOST     = os.getenv("RECARGA_PROXY_HOST", "").strip()
+RECARGA_PROXY_PORT     = os.getenv("RECARGA_PROXY_PORT", "823").strip()
+RECARGA_PROXY_USERNAME = os.getenv("RECARGA_PROXY_USERNAME", "")
+RECARGA_PROXY_PASSWORD = os.getenv("RECARGA_PROXY_PASSWORD", "")
 
 FIREBASE_API_KEY    = os.getenv("FIREBASE_API_KEY", "")
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "")
@@ -109,6 +116,9 @@ def _client_headers() -> dict:
 
 def _make_session() -> requests.Session:
     s = requests.Session()
+    # Consultas, preparação e compra usam a conexão direta, inclusive durante
+    # a migração de uma antiga configuração global HTTPS_PROXY.
+    s.trust_env = False
     s.headers.update(_client_headers())
     s.headers.update({
         "authorization":       f"Bearer {_state['bearer_token']}",
@@ -125,7 +135,27 @@ session = _make_session()
 # ==============================================================================
 
 def bearer_expirado() -> bool:
-    return not _state["bearer_token"] or (time.time() * 1000) >= (_state["bearer_expires"] - 300_000)
+    return not _state["bearer_token"] or (
+        bool(_state["bearer_expires"])
+        and time.time() * 1000 >= _state["bearer_expires"]
+    )
+
+
+def _login_proxies():
+    if not RECARGA_PROXY_HOST:
+        return None
+    if not RECARGA_PROXY_USERNAME or not RECARGA_PROXY_PASSWORD:
+        raise RuntimeError("Configuração do proxy de login RecargaPay incompleta")
+    try:
+        port = int(RECARGA_PROXY_PORT)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise RuntimeError("Porta do proxy de login RecargaPay inválida") from None
+    username = quote(RECARGA_PROXY_USERNAME, safe="")
+    password = quote(RECARGA_PROXY_PASSWORD, safe="")
+    url = f"http://{username}:{password}@{RECARGA_PROXY_HOST}:{port}"
+    return {"http": url, "https": url}
 
 
 def renovar_bearer_token() -> str:
@@ -257,18 +287,24 @@ def _renovar_bearer_token() -> str:
     log.info("[Auth] Google access_token renovado.")
 
     # Etapa 2: RecargaPay login
-    login_resp = requests.post(
-        f"{BASE_URL}/api/0.1/users/login",
-        data=_login_form(
-            cpf=LOGIN_CPF,
-            grant_type="google_access_token",
-            google_access_token=google_access_token,
-            hiddenAttributes="status-message,features",
-            source="conflict",
-        ),
-        headers=_auth_headers("https://recargapay.com.br/login/conflict", "/login/conflict"),
-        timeout=30,
-    )
+    proxies = _login_proxies()
+    log.info("[Auth] Conexão do login RecargaPay: %s", "proxy" if proxies else "direta")
+    try:
+        login_resp = requests.post(
+            f"{BASE_URL}/api/0.1/users/login",
+            data=_login_form(
+                cpf=LOGIN_CPF,
+                grant_type="google_access_token",
+                google_access_token=google_access_token,
+                hiddenAttributes="status-message,features",
+                source="conflict",
+            ),
+            headers=_auth_headers("https://recargapay.com.br/login/conflict", "/login/conflict"),
+            proxies=proxies,
+            timeout=30,
+        )
+    except requests.exceptions.ProxyError:
+        raise RuntimeError("Falha de conexão com o proxy no login RecargaPay") from None
     if login_resp.status_code != 200:
         raise _auth_failure("Falha re-login RecargaPay", login_resp)
 
@@ -281,7 +317,7 @@ def _ensure_auth():
     """Garante que o Bearer Token está válido antes de qualquer chamada."""
     with _auth_lock:
         if bearer_expirado():
-            log.warning("[Auth] Token ausente ou expirando — renovando proativamente...")
+            log.warning("[Auth] Token ausente ou expirado — gerando nova sessão...")
             renovar_bearer_token()
 
 

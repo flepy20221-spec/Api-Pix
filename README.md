@@ -44,6 +44,11 @@ RecargaPay retornado no login e a validade são gerados e guardados em memória.
 Não configure `BEARER_TOKEN`, `RECARGA_REFRESH_TOKEN` ou `BEARER_EXPIRES` no Railway:
 esses valores antigos são ignorados pelo código.
 
+O proxy de autenticação usa `RECARGA_PROXY_HOST`, `RECARGA_PROXY_PORT`,
+`RECARGA_PROXY_USERNAME` e `RECARGA_PROXY_PASSWORD`. Ele é aplicado somente ao
+login/re-login RecargaPay. O refresh Google e as consultas/pagamentos usam conexão
+direta. Não configure `HTTPS_PROXY` global para esse fluxo.
+
 ## Exemplo de uso
 
 ```bash
@@ -159,8 +164,8 @@ A API renova o Bearer Token automaticamente em 2 etapas:
 2. **RecargaPay login**: `grant_type=google_access_token`, CPF e formulário de dispositivo do Python → novo Bearer Token (~24h)
 
 A inicialização tenta gerar a sessão em segundo plano e registra recusas do
-provedor sem gravar tokens nos logs. A renovação também acontece antes de usar uma sessão ausente ou a menos de
-cinco minutos de expirar. Nos HTTP 401/403, consultas refazem a cadeia Google e são
+provedor sem gravar tokens nos logs. A sessão é reaproveitada até a expiração.
+Quando o bearer está ausente ou expirado, a API gera outra sessão. Nos HTTP 401/403, consultas refazem a cadeia Google e são
 repetidas uma única vez com o bearer novo. O refresh direto RecargaPay não é usado.
 Cada processo inicia com a sessão vazia e guarda o bearer gerado em memória para
 as chamadas seguintes. `/status/renew` permite solicitar outra sessão pela mesma
