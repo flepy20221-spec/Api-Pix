@@ -35,7 +35,7 @@ class ClientHeadersTest(unittest.TestCase):
         self.assertIn("Android 12; moto g31", request.headers["user-agent"])
         self.assertNotIn("x-pin", request.headers)
 
-    def test_renewal_uses_same_mobile_headers_without_stale_authentication(self):
+    def test_renewal_uses_current_bearer_in_python_login_headers(self):
         google = requests.Response()
         google.status_code = 200
         google._content = b'{"access_token":"google-test-token"}'
@@ -48,6 +48,7 @@ class ClientHeadersTest(unittest.TestCase):
         }).encode()
         with patch.dict(core._state), patch.dict(core.session.headers), \
              patch.object(core.requests, "post", side_effect=[google, login]) as post:
+            core._state["bearer_token"] = "current-test-token"
             core.renovar_bearer_token()
             headers = post.call_args.kwargs["headers"]
             self.assertEqual(headers["x-app-version"], core.APP_VERSION)
@@ -55,7 +56,7 @@ class ClientHeadersTest(unittest.TestCase):
             self.assertEqual(headers["user-agent"], core.USER_AGENT)
             self.assertEqual(headers["x-threeds2-sdk-version"], core.THREEDS2_SDK_VERSION)
             self.assertEqual(headers["content-type"], "application/x-www-form-urlencoded;charset=UTF-8")
-            self.assertEqual(headers["authorization"], "Bearer ")
+            self.assertEqual(headers["authorization"], "Bearer current-test-token")
             self.assertEqual(headers["x-user"], core.USER_ID)
             self.assertEqual(core.session.headers["authorization"], "Bearer renewed-test-token")
 

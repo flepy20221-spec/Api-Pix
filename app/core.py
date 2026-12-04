@@ -136,6 +136,69 @@ def renovar_bearer_token() -> str:
         return _renovar_bearer_token()
 
 
+def _login_form(**extra) -> dict:
+    """Formulário base compartilhado pelo login e refresh, como no Python."""
+    form = {
+        "device_ids": json.dumps(_device_ids()),
+        "device_id": DEVICE_ID,
+        "client_id": CLIENT_ID,
+        "user_data": "true",
+        "extra_info": json.dumps({"geo": _extra_info()["geo"]}),
+        "dc": "",
+        "kid": "",
+        "login_only": "true",
+        "flow": "LOGIN",
+        "terms_and_conditions": "general-terms,privacy-policy,cc-and-specific-terms",
+    }
+    form.update(extra)
+    return form
+
+
+def _auth_headers(referer: str, screen: str) -> dict:
+    return {
+        **_client_headers(),
+        "authorization": f"Bearer {_state['bearer_token']}",
+        "x-user": USER_ID,
+        "referer": referer,
+        "x-screen": screen,
+        "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+    }
+
+
+def _store_session(data: dict, fallback_refresh: str) -> str:
+    """Valida a resposta antes de substituir a sessão usada pelas requisições."""
+    token = data.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeError("Resposta de autenticação sem access_token válido")
+    expires = int(data.get("expires", 0))
+    _state.update({
+        "bearer_token": token,
+        "bearer_expires": expires,
+        "recarga_refresh_token": data.get("refresh_token") or fallback_refresh,
+        "login_count": _state["login_count"] + 1,
+        "last_login": datetime.utcnow().isoformat(),
+    })
+    session.headers["authorization"] = f"Bearer {token}"
+    return token
+
+
+def refresh_session(refresh_token: str = None) -> str:
+    """Tenta o refresh RecargaPay do Python; a recuperação usa Google se falhar."""
+    with _auth_lock:
+        token = refresh_token or _state["recarga_refresh_token"]
+        if not token:
+            raise RuntimeError("Refresh token RecargaPay ausente")
+        response = requests.post(
+            f"{BASE_URL}/api/0.1/users/login",
+            data=_login_form(grant_type="refresh_token", refresh_token=token),
+            headers=_auth_headers("https://recargapay.com.br/", "/"),
+            timeout=30,
+        )
+        if response.status_code != 200:
+            raise _auth_failure("Falha refresh RecargaPay", response)
+        return _store_session(response.json(), token)
+
+
 def _auth_failure(stage: str, response: requests.Response) -> RuntimeError:
     """Inclui somente metadados da recusa, sem copiar tokens ou dados da conta."""
     content_type = response.headers.get("content-type", "").split(";", 1)[0]
@@ -171,8 +234,7 @@ def _renovar_bearer_token() -> str:
             "refresh_token": GOOGLE_REFRESH_TOKEN,
             "grant_type":    "refresh_token",
         },
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=15,
+        timeout=30,
     )
     if g_resp.status_code != 200:
         raise _auth_failure("Falha Google token", g_resp)
@@ -183,57 +245,23 @@ def _renovar_bearer_token() -> str:
     log.info("[Auth] Google access_token renovado.")
 
     # Etapa 2: RecargaPay login
-    device_ids_json = json.dumps([
-        {"type": "androidId",  "id": DEVICE_ID},
-        {"type": "uuid",       "id": DEVICE_UUID},
-        {"type": "instanceid", "id": DEVICE_INSTID},
-    ])
     login_resp = requests.post(
         f"{BASE_URL}/api/0.1/users/login",
-        data={
-            "grant_type":           "google_access_token",
-            "google_access_token":  google_access_token,
-            "client_id":            CLIENT_ID,
-            "device_id":            DEVICE_ID,
-            "device_ids":           device_ids_json,
-            "cpf":                  LOGIN_CPF,
-            "user_data":            "true",
-            "extra_info":           json.dumps({"geo": _extra_info()["geo"]}),
-            "dc":                   "",
-            "kid":                  "",
-            "login_only":           "true",
-            "flow":                 "LOGIN",
-            "terms_and_conditions": "general-terms,privacy-policy,cc-and-specific-terms",
-            "hiddenAttributes":     "status-message,features",
-            "source":               "conflict",
-        },
-        headers={
-            **_client_headers(),
-            # O login inicial do Python identifica a conta sem reutilizar o bearer antigo.
-            "x-user":              USER_ID,
-            "authorization":       "Bearer ",
-            "referer":             "https://recargapay.com.br/login/conflict",
-            "x-screen":            "/login/conflict",
-            "content-type":        "application/x-www-form-urlencoded;charset=UTF-8",
-        },
-        timeout=15,
+        data=_login_form(
+            cpf=LOGIN_CPF,
+            grant_type="google_access_token",
+            google_access_token=google_access_token,
+            hiddenAttributes="status-message,features",
+            source="conflict",
+        ),
+        headers=_auth_headers("https://recargapay.com.br/login/conflict", "/login/conflict"),
+        timeout=30,
     )
     if login_resp.status_code != 200:
         raise _auth_failure("Falha re-login RecargaPay", login_resp)
 
-    login_data = login_resp.json()
-    new_bearer  = login_data["access_token"]
-    new_refresh = login_data.get("refresh_token", _state["recarga_refresh_token"])
-    new_expires = int(login_data.get("expires", 0))
-
-    _state["bearer_token"]          = new_bearer
-    _state["bearer_expires"]        = new_expires
-    _state["recarga_refresh_token"] = new_refresh
-    _state["login_count"]          += 1
-    _state["last_login"]            = datetime.utcnow().isoformat()
-
-    session.headers["authorization"] = f"Bearer {new_bearer}"
-    log.info("[Auth] Bearer Token renovado (expira em ~%.1fh)", (new_expires/1000 - time.time())/3600)
+    new_bearer = _store_session(login_resp.json(), _state["recarga_refresh_token"])
+    log.info("[Auth] Bearer Token renovado (expira em ~%.1fh)", (_state["bearer_expires"]/1000 - time.time())/3600)
     return new_bearer
 
 
@@ -242,7 +270,13 @@ def _ensure_auth():
     with _auth_lock:
         if bearer_expirado():
             log.warning("[Auth] Token ausente ou expirando — renovando proativamente...")
-            renovar_bearer_token()
+            try:
+                renovar_bearer_token()
+            except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                if not _state["recarga_refresh_token"]:
+                    raise
+                log.warning("[Auth] Re-login Google falhou (%s) — tentando refresh RecargaPay", type(exc).__name__)
+                refresh_session()
 
 
 def _check_401(r: requests.Response):
@@ -252,16 +286,31 @@ def _check_401(r: requests.Response):
 
 
 def _request_with_auth_retry(send):
-    """Repeat a pre-purchase request once after an expired bearer token."""
+    """Recupera consultas: refresh RecargaPay primeiro, depois re-login Google."""
     generation = _state["login_count"]
     response = send()
     if response.status_code in (401, 403):
-        with _auth_lock:
-            if _state["login_count"] == generation:
-                log.warning("[Auth] HTTP %s — renovando token e repetindo consulta...", response.status_code)
-                renovar_bearer_token()
+        used_refresh = _recover_auth(generation)
+        generation = _state["login_count"]
         response = send()
+        if used_refresh and response.status_code in (401, 403):
+            _recover_auth(generation, allow_refresh=False)
+            response = send()
     return response
+
+
+def _recover_auth(generation: int, allow_refresh: bool = True) -> bool:
+    with _auth_lock:
+        if _state["login_count"] != generation:
+            return False
+        if allow_refresh and _state["recarga_refresh_token"]:
+            try:
+                refresh_session()
+                return True
+            except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                log.warning("[Auth] Refresh RecargaPay falhou (%s) — tentando Google", type(exc).__name__)
+        renovar_bearer_token()
+        return False
 
 
 # ==============================================================================

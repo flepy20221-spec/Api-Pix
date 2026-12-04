@@ -27,6 +27,7 @@ class GoogleRenewalTest(unittest.TestCase):
         self.headers = patch.dict(core.session.headers)
         self.state.start()
         self.headers.start()
+        core.session.headers["authorization"] = "Bearer old-test-bearer"
         self.addCleanup(self.state.stop)
         self.addCleanup(self.headers.stop)
         self.google = response(200, {"access_token": "google-test-access", "expires_in": 900})
@@ -75,13 +76,14 @@ class GoogleRenewalTest(unittest.TestCase):
         self.assertEqual(json.loads(form["extra_info"])["geo"]["lat"], core.GEO_LAT)
         self.assertNotIn("client_secret", form)
         self.assertEqual(login_call.kwargs["headers"]["x-screen"], "/login/conflict")
-        self.assertEqual(login_call.kwargs["headers"]["authorization"], "Bearer ")
+        self.assertEqual(login_call.kwargs["headers"]["authorization"], "Bearer old-test-bearer")
         self.assertEqual(login_call.kwargs["headers"]["x-user"], core.USER_ID)
         self.assertAlmostEqual(core._state["google_token_expiry"] - time.time(), 900, delta=3)
 
     def test_unauthorized_query_retries_with_new_bearer(self):
         for status in (401, 403):
             with self.subTest(status=status):
+                core._state["recarga_refresh_token"] = ""
                 seen = []
 
                 def send():
@@ -93,6 +95,70 @@ class GoogleRenewalTest(unittest.TestCase):
                 self.assertEqual(result.status_code, 200)
                 self.assertEqual(len(seen), 2)
                 self.assertEqual(seen[-1], "Bearer new-test-bearer")
+
+    def test_recarga_refresh_is_attempted_before_google(self):
+        seen = []
+
+        def send():
+            seen.append(core.session.headers["authorization"])
+            return response(403 if len(seen) == 1 else 200, {})
+
+        with patch.object(core.requests, "post", return_value=self.login) as auth:
+            result = core._request_with_auth_retry(send)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(seen, ["Bearer old-test-bearer", "Bearer new-test-bearer"])
+        auth.assert_called_once()
+        self.assertEqual(auth.call_args.kwargs["data"]["grant_type"], "refresh_token")
+        self.assertEqual(auth.call_args.kwargs["data"]["refresh_token"], "old-test-refresh")
+        self.assertEqual(auth.call_args.kwargs["headers"]["authorization"], "Bearer old-test-bearer")
+        self.assertEqual(auth.call_args.kwargs["headers"]["x-screen"], "/")
+
+    def test_rejected_recarga_refresh_falls_back_to_google(self):
+        with patch.object(core.requests, "post", side_effect=[response(403, {}), self.google, self.login]) as auth, \
+             patch.object(core.session, "get", side_effect=[response(401, {}), response(200, {})]) as query:
+            result = core._request_with_auth_retry(lambda: core.session.get("https://example.invalid/"))
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual([c.kwargs["data"]["grant_type"] for c in auth.call_args_list],
+                         ["refresh_token", "refresh_token", "google_access_token"])
+        self.assertEqual(auth.call_args_list[1].args[0], "https://oauth2.googleapis.com/token")
+
+    def test_invalid_refreshed_session_falls_back_once_to_google(self):
+        refreshed = response(200, {"access_token": "refreshed-but-rejected", "expires": self.login.json()["expires"]})
+        seen = []
+
+        def send():
+            seen.append(core.session.headers["authorization"])
+            return response(401 if len(seen) < 3 else 200, {})
+
+        with patch.object(core.requests, "post", side_effect=[refreshed, self.google, self.login]) as auth:
+            result = core._request_with_auth_retry(send)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(seen, ["Bearer old-test-bearer", "Bearer refreshed-but-rejected", "Bearer new-test-bearer"])
+        self.assertEqual(auth.call_args.kwargs["headers"]["authorization"], "Bearer refreshed-but-rejected")
+
+    def test_recovery_stops_after_google_retry_is_also_rejected(self):
+        with patch.object(core.requests, "post", side_effect=[self.login, self.google, self.login]) as auth, \
+             patch.object(core.session, "get", return_value=response(403, {})) as query:
+            result = core._request_with_auth_retry(lambda: core.session.get("https://example.invalid/"))
+        self.assertEqual(result.status_code, 403)
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(auth.call_count, 3)
+
+    def test_expired_session_can_recover_if_google_login_fails(self):
+        core._state["bearer_expires"] = 0
+        with patch.object(core.requests, "post", side_effect=[self.google, response(403, {}), self.login]) as auth:
+            core._ensure_auth()
+        self.assertEqual(core._state["bearer_token"], "new-test-bearer")
+        self.assertEqual([c.kwargs["data"]["grant_type"] for c in auth.call_args_list],
+                         ["refresh_token", "google_access_token", "refresh_token"])
+
+    def test_empty_refresh_response_preserves_existing_session(self):
+        with patch.object(core.requests, "post", return_value=response(200, {})):
+            with self.assertRaisesRegex(RuntimeError, "access_token"):
+                core.refresh_session()
+        self.assertEqual(core._state["bearer_token"], "old-test-bearer")
+        self.assertEqual(core._state["recarga_refresh_token"], "old-test-refresh")
 
     def test_expiring_session_is_renewed_once_for_concurrent_requests(self):
         core._state["bearer_expires"] = int((time.time() + 60) * 1000)
