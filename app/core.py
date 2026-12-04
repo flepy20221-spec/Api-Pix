@@ -24,10 +24,6 @@ log = logging.getLogger(__name__)
 # CONFIGURAÇÃO — valores de conta/dispositivo somente via ambiente do serviço.
 # ==============================================================================
 
-BEARER_TOKEN          = os.getenv("BEARER_TOKEN", "")
-RECARGA_REFRESH_TOKEN = os.getenv("RECARGA_REFRESH_TOKEN", "")
-BEARER_EXPIRES        = int(os.getenv("BEARER_EXPIRES", "0") or "0")
-
 USER_ID        = os.getenv("USER_ID", "")
 CLIENT_ID      = os.getenv("CLIENT_ID", "")
 DEVICE_ID      = os.getenv("DEVICE_ID", "")
@@ -76,9 +72,9 @@ THREEDS2_RETURN_URL = os.getenv("RECARGA_THREEDS2_RETURN_URL", "recarga://adyen/
 # ==============================================================================
 
 _state = {
-    "bearer_token":           BEARER_TOKEN,
-    "bearer_expires":         BEARER_EXPIRES,
-    "recarga_refresh_token":  RECARGA_REFRESH_TOKEN,
+    "bearer_token":           "",
+    "bearer_expires":         0,
+    "recarga_refresh_token":  "",
     "google_access_token":    "",
     "google_token_expiry":    0,
     "fis_auth_token":         "",
@@ -165,7 +161,7 @@ def _auth_headers(referer: str, screen: str) -> dict:
     }
 
 
-def _store_session(data: dict, fallback_refresh: str) -> str:
+def _store_session(data: dict) -> str:
     """Valida a resposta antes de substituir a sessão usada pelas requisições."""
     token = data.get("access_token")
     if not isinstance(token, str) or not token.strip():
@@ -174,29 +170,12 @@ def _store_session(data: dict, fallback_refresh: str) -> str:
     _state.update({
         "bearer_token": token,
         "bearer_expires": expires,
-        "recarga_refresh_token": data.get("refresh_token") or fallback_refresh,
+        "recarga_refresh_token": data.get("refresh_token") or _state["recarga_refresh_token"],
         "login_count": _state["login_count"] + 1,
         "last_login": datetime.utcnow().isoformat(),
     })
     session.headers["authorization"] = f"Bearer {token}"
     return token
-
-
-def refresh_session(refresh_token: str = None) -> str:
-    """Tenta o refresh RecargaPay do Python; a recuperação usa Google se falhar."""
-    with _auth_lock:
-        token = refresh_token or _state["recarga_refresh_token"]
-        if not token:
-            raise RuntimeError("Refresh token RecargaPay ausente")
-        response = requests.post(
-            f"{BASE_URL}/api/0.1/users/login",
-            data=_login_form(grant_type="refresh_token", refresh_token=token),
-            headers=_auth_headers("https://recargapay.com.br/", "/"),
-            timeout=30,
-        )
-        if response.status_code != 200:
-            raise _auth_failure("Falha refresh RecargaPay", response)
-        return _store_session(response.json(), token)
 
 
 def _auth_failure(stage: str, response: requests.Response) -> RuntimeError:
@@ -260,21 +239,9 @@ def _renovar_bearer_token() -> str:
     if login_resp.status_code != 200:
         raise _auth_failure("Falha re-login RecargaPay", login_resp)
 
-    new_bearer = _store_session(login_resp.json(), _state["recarga_refresh_token"])
+    new_bearer = _store_session(login_resp.json())
     log.info("[Auth] Bearer Token renovado (expira em ~%.1fh)", (_state["bearer_expires"]/1000 - time.time())/3600)
     return new_bearer
-
-
-def renovar_sessao() -> str:
-    """Re-login Google com a recuperação RecargaPay disponível no Python."""
-    with _auth_lock:
-        try:
-            return renovar_bearer_token()
-        except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError) as exc:
-            if not _state["recarga_refresh_token"]:
-                raise
-            log.warning("[Auth] Re-login Google falhou (%s) — tentando refresh RecargaPay", type(exc).__name__)
-            return refresh_session()
 
 
 def _ensure_auth():
@@ -282,41 +249,20 @@ def _ensure_auth():
     with _auth_lock:
         if bearer_expirado():
             log.warning("[Auth] Token ausente ou expirando — renovando proativamente...")
-            renovar_sessao()
-
-
-def _check_401(r: requests.Response):
-    if r.status_code == 401:
-        log.warning("[Auth] HTTP 401 — renovando token...")
-        renovar_bearer_token()
+            renovar_bearer_token()
 
 
 def _request_with_auth_retry(send):
-    """Recupera consultas: refresh RecargaPay primeiro, depois re-login Google."""
+    """Autentica via Google e repete uma consulta recusada uma única vez."""
+    _ensure_auth()
     generation = _state["login_count"]
     response = send()
     if response.status_code in (401, 403):
-        used_refresh = _recover_auth(generation)
-        generation = _state["login_count"]
+        with _auth_lock:
+            if _state["login_count"] == generation:
+                renovar_bearer_token()
         response = send()
-        if used_refresh and response.status_code in (401, 403):
-            _recover_auth(generation, allow_refresh=False)
-            response = send()
     return response
-
-
-def _recover_auth(generation: int, allow_refresh: bool = True) -> bool:
-    with _auth_lock:
-        if _state["login_count"] != generation:
-            return False
-        if allow_refresh and _state["recarga_refresh_token"]:
-            try:
-                refresh_session()
-                return True
-            except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError) as exc:
-                log.warning("[Auth] Refresh RecargaPay falhou (%s) — tentando Google", type(exc).__name__)
-        renovar_bearer_token()
-        return False
 
 
 # ==============================================================================
@@ -484,43 +430,43 @@ def get_pins(pin: str = None) -> dict:
 
 
 def get_pix_contact_overview() -> dict:
-    r = session.get(
+    r = _request_with_auth_retry(lambda: session.get(
         f"{BASE_URL}/api/v2/persons/me/dict/pix/contact/overview",
         headers=_h("https://recargapay.com.br/", "/pix/transactions/contacts"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
 
 def get_pix_keys() -> list:
-    r = session.get(
+    r = _request_with_auth_retry(lambda: session.get(
         f"{BASE_URL}/api/v2/persons/me/dict/keys",
         headers=_h("https://recargapay.com.br/", "/pix/transactions/contacts"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
 
 def get_pix_participants() -> list:
-    r = session.get(
+    r = _request_with_auth_retry(lambda: session.get(
         f"{BASE_URL}/api/v2/persons/me/dict/pix/participants",
         headers=_h("https://recargapay.com.br/pix/transactions/contacts",
                    "/pix/transactions/prices"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
 
 def get_creditcards() -> dict:
-    r = session.get(
+    r = _request_with_auth_retry(lambda: session.get(
         f"{BASE_URL}/api/0.1/users/me/creditcards",
         headers=_h("https://recargapay.com.br/pix/transactions/prices",
                    "/pix/transactions/prices"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
@@ -543,7 +489,7 @@ def post_pix_payment_by_contact(
 ) -> dict:
     if integrity_hash is None:
         integrity_hash = build_integrity_hash(person_id)
-    r = session.post(
+    r = _request_with_auth_retry(lambda: session.post(
         f"{BASE_URL}/api/v2/persons/me/dict/pix/payments",
         json={
             "receiver": {
@@ -556,8 +502,7 @@ def post_pix_payment_by_contact(
                    "/pix/transactions/contacts",
                    ctype="application/json;charset=UTF-8"),
         timeout=30,
-    )
-    _check_401(r)
+    ))
     _handle_pix_error(r)
     r.raise_for_status()
     return r.json()
@@ -614,7 +559,7 @@ def create_shopping_cart(pix_id: str, amount: str, currency: str = "BRL", descri
     if msg:
         pix_payment_data["description"] = msg
 
-    r = session.post(
+    r = _request_with_auth_retry(lambda: session.post(
         f"{BASE_URL}/api/0.1/users/me/shopping-carts",
         data={
             "device_ids":       json.dumps(_device_ids()),
@@ -626,39 +571,40 @@ def create_shopping_cart(pix_id: str, amount: str, currency: str = "BRL", descri
                    "/pix/transactions/prices",
                    ctype="application/x-www-form-urlencoded;charset=UTF-8"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
 
 def set_payment_method(cart_id: str, method: str = "WALLET") -> dict:
-    r = session.put(
+    r = _request_with_auth_retry(lambda: session.put(
         f"{BASE_URL}/api/0.1/users/me/shopping-carts/{cart_id}",
         data={"payment_method_id": method},
         headers=_h("https://recargapay.com.br/shopping/cart/payments-methods",
                    "/shopping/cart/payments-methods",
                    ctype="application/x-www-form-urlencoded;charset=UTF-8"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
 
 def post_sr_session(flow: str = "startup") -> dict:
     """Cria uma sessão SR (anti-fraude/Sardine) antes de executar a compra."""
-    r = session.post(
+    r = _request_with_auth_retry(lambda: session.post(
         f"{BASE_URL}/api/v2/persons/me/sr-sessions",
         json={"flow": flow},
         headers=_h("https://recargapay.com.br/shopping/cart/confirmed",
                    "/shopping/cart/confirmed",
                    ctype="application/json;charset=UTF-8"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 
 
 def execute_purchase(cart_id: str, pin: str = None) -> dict:
+    _ensure_auth()
     r = session.post(
         f"{BASE_URL}/api/v2/users/me/shopping-carts/{cart_id}/purchases",
         data={
@@ -684,12 +630,12 @@ def poll_status(cart_id: str, run_id: str, max_attempts: int = 20, interval: flo
     url = f"{BASE_URL}/api/v2/users/me/shopping-carts/{cart_id}/purchases/{run_id}"
     data = {}
     for _ in range(max_attempts):
-        r = session.get(
+        r = _request_with_auth_retry(lambda: session.get(
             url,
             headers=_h("https://recargapay.com.br/user/retry-redirection",
                         "/user/retry-redirection"),
             timeout=30,
-        )
+        ))
         r.raise_for_status()
         data = r.json()
         if data.get("done", False):
@@ -699,13 +645,13 @@ def poll_status(cart_id: str, run_id: str, max_attempts: int = 20, interval: flo
 
 
 def get_raf_context() -> dict:
-    r = session.get(
+    r = _request_with_auth_retry(lambda: session.get(
         f"{BASE_URL}/api/0.1/users/me/raf-context/header",
         params={"is_receipt": "true"},
         headers=_h("https://recargapay.com.br/user/retry-redirection",
                    "/shopping/*/receipt"),
         timeout=30,
-    )
+    ))
     r.raise_for_status()
     return r.json()
 

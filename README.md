@@ -39,8 +39,10 @@ API de automação de pagamentos PIX via RecargaPay, construída com **FastAPI**
 
 Configure também os identificadores da conta/dispositivo e os segredos do serviço
 indicados no `.env.example`, com os mesmos valores da sessão do Python.
-`BEARER_TOKEN`, `RECARGA_REFRESH_TOKEN` e `BEARER_EXPIRES` são opcionais: se o bearer
-estiver ausente ou expirando, a API obtém uma nova sessão automaticamente.
+O único token de sessão configurado é `GOOGLE_REFRESH_TOKEN`. O bearer, o refresh
+RecargaPay retornado no login e a validade são gerados e guardados em memória.
+Não configure `BEARER_TOKEN`, `RECARGA_REFRESH_TOKEN` ou `BEARER_EXPIRES` no Railway:
+esses valores antigos são ignorados pelo código.
 
 ## Exemplo de uso
 
@@ -157,13 +159,11 @@ A API renova o Bearer Token automaticamente em 2 etapas:
 2. **RecargaPay login**: `grant_type=google_access_token`, CPF e formulário de dispositivo do Python → novo Bearer Token (~24h)
 
 A renovação acontece sob demanda antes de usar uma sessão ausente ou a menos de
-cinco minutos de expirar. Nos HTTP 401/403, consultas tentam primeiro o refresh
-RecargaPay. Se ele falhar ou a consulta continuar recusada, usam a cadeia Google e
-repetem a consulta uma última vez. O refresh direto RecargaPay está marcado como
-não verificado no Python de referência, por isso ele sempre tem o fallback Google.
-O login e o refresh enviam o bearer atual nos cabeçalhos, como o Python.
-A expiração proativa e `/status/renew` usam a mesma recuperação: se o login Google
-falhar, tentam o refresh RecargaPay disponível.
+cinco minutos de expirar. Nos HTTP 401/403, consultas refazem a cadeia Google e são
+repetidas uma única vez com o bearer novo. O refresh direto RecargaPay não é usado.
+Cada processo inicia com a sessão vazia e guarda o bearer gerado em memória para
+as chamadas seguintes. `/status/renew` permite solicitar outra sessão pela mesma
+cadeia Google. O login envia o bearer atual nos cabeçalhos, como o Python.
 A compra que efetiva o pagamento não é repetida.
 O processo atualiza o token em memória; após reiniciar, pode obter outra sessão a
 partir do mesmo refresh Google, sem preencher o bearer manualmente.
