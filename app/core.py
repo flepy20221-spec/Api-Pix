@@ -136,6 +136,24 @@ def renovar_bearer_token() -> str:
         return _renovar_bearer_token()
 
 
+def _auth_failure(stage: str, response: requests.Response) -> RuntimeError:
+    """Inclui somente metadados da recusa, sem copiar tokens ou dados da conta."""
+    content_type = response.headers.get("content-type", "").split(";", 1)[0]
+    code = ""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            candidate = data.get("code") or data.get("error_code") or data.get("error")
+            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", candidate):
+                code = candidate
+    except ValueError:
+        pass
+    detail = f" code={code}" if code else ""
+    if content_type in ("application/json", "text/html", "text/plain"):
+        detail += f" response={content_type}"
+    return RuntimeError(f"{stage}: HTTP {response.status_code}{detail}")
+
+
 def _renovar_bearer_token() -> str:
     """
     Renova o Bearer Token em 2 etapas:
@@ -157,7 +175,7 @@ def _renovar_bearer_token() -> str:
         timeout=15,
     )
     if g_resp.status_code != 200:
-        raise RuntimeError(f"Falha Google token: HTTP {g_resp.status_code}")
+        raise _auth_failure("Falha Google token", g_resp)
 
     google_access_token = g_resp.json()["access_token"]
     _state["google_access_token"] = google_access_token
@@ -201,7 +219,7 @@ def _renovar_bearer_token() -> str:
         timeout=15,
     )
     if login_resp.status_code != 200:
-        raise RuntimeError(f"Falha re-login RecargaPay: HTTP {login_resp.status_code}")
+        raise _auth_failure("Falha re-login RecargaPay", login_resp)
 
     login_data = login_resp.json()
     new_bearer  = login_data["access_token"]

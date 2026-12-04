@@ -117,6 +117,14 @@ class GoogleRenewalTest(unittest.TestCase):
         purchase.assert_called_once()
         auth.assert_not_called()
 
+    def test_auth_error_exposes_only_code_and_response_type(self):
+        error = response(403, {"code": "access_denied", "message": "PRIVATE-ACCOUNT-DATA"})
+        error.headers["Content-Type"] = "application/json;charset=UTF-8"
+        detail = str(core._auth_failure("RecargaPay", error))
+        self.assertIn("code=access_denied", detail)
+        self.assertIn("response=application/json", detail)
+        self.assertNotIn("PRIVATE-ACCOUNT-DATA", detail)
+
 
 if __name__ == "__main__":
     unittest.main()
