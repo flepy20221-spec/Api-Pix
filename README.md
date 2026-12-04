@@ -162,6 +162,8 @@ RecargaPay. Se ele falhar ou a consulta continuar recusada, usam a cadeia Google
 repetem a consulta uma última vez. O refresh direto RecargaPay está marcado como
 não verificado no Python de referência, por isso ele sempre tem o fallback Google.
 O login e o refresh enviam o bearer atual nos cabeçalhos, como o Python.
+A expiração proativa e `/status/renew` usam a mesma recuperação: se o login Google
+falhar, tentam o refresh RecargaPay disponível.
 A compra que efetiva o pagamento não é repetida.
 O processo atualiza o token em memória; após reiniciar, pode obter outra sessão a
 partir do mesmo refresh Google, sem preencher o bearer manualmente.

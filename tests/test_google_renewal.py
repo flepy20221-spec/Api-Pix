@@ -160,6 +160,22 @@ class GoogleRenewalTest(unittest.TestCase):
         self.assertEqual(core._state["bearer_token"], "old-test-bearer")
         self.assertEqual(core._state["recarga_refresh_token"], "old-test-refresh")
 
+    def test_manual_renewal_uses_the_same_recovery_as_automatic_expiry(self):
+        import os
+        from fastapi.testclient import TestClient
+        from main import app
+
+        with patch.dict(os.environ, {"PIX_API_TOKEN": "renewal-test-service-token"}), \
+             patch.object(core.requests, "post", side_effect=[self.google, response(403, {}), self.login]) as auth:
+            result = TestClient(app).post(
+                "/status/renew?force=true",
+                headers={"Authorization": "Bearer renewal-test-service-token"},
+            )
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(result.json()["success"])
+        self.assertEqual(core._state["bearer_token"], "new-test-bearer")
+        self.assertEqual(auth.call_args.kwargs["data"]["grant_type"], "refresh_token")
+
     def test_expiring_session_is_renewed_once_for_concurrent_requests(self):
         core._state["bearer_expires"] = int((time.time() + 60) * 1000)
         with patch.object(core.requests, "post", side_effect=[self.google, self.login]) as auth:

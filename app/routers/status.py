@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException
 
 from app.core import (
-    _state, bearer_expirado, renovar_bearer_token,
+    _state, bearer_expirado, renovar_sessao,
     BEARER_TOKEN, BEARER_EXPIRES,
 )
 from app.models.schemas import StatusResponse, RenewResponse, TokenStatus
@@ -101,6 +101,8 @@ def renew_token(force: bool = False):
     1. Google OAuth2: `refresh_token` → novo `access_token` (sem `client_secret`)
     2. RecargaPay `/users/login`: `grant_type=google_access_token` → novo Bearer Token
 
+    Se o re-login falhar e houver refresh RecargaPay, tenta essa recuperação.
+
     O token é renovado automaticamente quando expira, mas este endpoint
     permite forçar a renovação a qualquer momento.
     """
@@ -114,7 +116,7 @@ def renew_token(force: bool = False):
         )
 
     try:
-        new_token = renovar_bearer_token()
+        new_token = renovar_sessao()
         remaining_h = max(0, _state["bearer_expires"] / 1000 - time.time()) / 3600
         return RenewResponse(
             success      = True,

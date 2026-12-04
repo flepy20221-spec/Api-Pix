@@ -265,18 +265,24 @@ def _renovar_bearer_token() -> str:
     return new_bearer
 
 
+def renovar_sessao() -> str:
+    """Re-login Google com a recuperação RecargaPay disponível no Python."""
+    with _auth_lock:
+        try:
+            return renovar_bearer_token()
+        except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            if not _state["recarga_refresh_token"]:
+                raise
+            log.warning("[Auth] Re-login Google falhou (%s) — tentando refresh RecargaPay", type(exc).__name__)
+            return refresh_session()
+
+
 def _ensure_auth():
     """Garante que o Bearer Token está válido antes de qualquer chamada."""
     with _auth_lock:
         if bearer_expirado():
             log.warning("[Auth] Token ausente ou expirando — renovando proativamente...")
-            try:
-                renovar_bearer_token()
-            except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError) as exc:
-                if not _state["recarga_refresh_token"]:
-                    raise
-                log.warning("[Auth] Re-login Google falhou (%s) — tentando refresh RecargaPay", type(exc).__name__)
-                refresh_session()
+            renovar_sessao()
 
 
 def _check_401(r: requests.Response):
