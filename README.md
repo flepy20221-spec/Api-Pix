@@ -158,7 +158,8 @@ A API renova o Bearer Token automaticamente em 2 etapas:
 1. **Google OAuth2**: `GOOGLE_REFRESH_TOKEN` → novo `access_token` (sem `client_secret`)
 2. **RecargaPay login**: `grant_type=google_access_token`, CPF e formulário de dispositivo do Python → novo Bearer Token (~24h)
 
-A renovação acontece sob demanda antes de usar uma sessão ausente ou a menos de
+A inicialização tenta gerar a sessão em segundo plano e registra recusas do
+provedor sem gravar tokens nos logs. A renovação também acontece antes de usar uma sessão ausente ou a menos de
 cinco minutos de expirar. Nos HTTP 401/403, consultas refazem a cadeia Google e são
 repetidas uma única vez com o bearer novo. O refresh direto RecargaPay não é usado.
 Cada processo inicia com a sessão vazia e guarda o bearer gerado em memória para

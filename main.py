@@ -19,6 +19,8 @@ Endpoints:
 """
 
 import logging
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import os
 import time
 import uuid
@@ -33,7 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.routers import pix_router, status_router
-from app.core import PixError
+from app.core import PixError, _ensure_auth
 
 # ==============================================================================
 # LOGGING
@@ -49,7 +51,28 @@ log = logging.getLogger("recargapay")
 # APP
 # ==============================================================================
 
+def _initialize_session():
+    """Gera a sessão no início; uma recusa do provedor mantém a API disponível."""
+    try:
+        _ensure_auth()
+    except Exception as exc:
+        # A falha HTTP já foi registrada pelo core com metadados sanitizados.
+        log.warning("[Auth] Inicialização da sessão pendente (%s)", type(exc).__name__)
+
+
+@asynccontextmanager
+async def lifespan(application):
+    task = asyncio.create_task(asyncio.to_thread(_initialize_session))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 app = FastAPI(
+    lifespan    = lifespan,
     title       = "RecargaPay PIX API",
     description = (
         "API de automação de pagamentos PIX via RecargaPay.\n\n"
