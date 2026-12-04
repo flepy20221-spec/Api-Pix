@@ -32,11 +32,15 @@ API de automação de pagamentos PIX via RecargaPay, construída com **FastAPI**
 
 | Variável | Descrição |
 |----------|-----------|
-| `GOOGLE_REFRESH_TOKEN` | Token permanente Google OAuth2 (renovação automática do Bearer) |
-| `BEARER_TOKEN` | Bearer Token RecargaPay atual |
+| `GOOGLE_CLIENT_ID` | Client ID OAuth do aplicativo, correspondente ao refresh token |
+| `GOOGLE_REFRESH_TOKEN` | Refresh token Google OAuth2 usado para renovar a sessão |
+| `LOGIN_CPF` | CPF da conta, no formato usado pelo Python |
 | `PIN_CODE` | PIN de segurança da conta |
 
-As demais variáveis já têm valores padrão extraídos do APK/HAR.
+Configure também os identificadores da conta/dispositivo e os segredos do serviço
+indicados no `.env.example`, com os mesmos valores da sessão do Python.
+`BEARER_TOKEN`, `RECARGA_REFRESH_TOKEN` e `BEARER_EXPIRES` são opcionais: se o bearer
+estiver ausente ou expirando, a API obtém uma nova sessão automaticamente.
 
 ## Exemplo de uso
 
@@ -150,9 +154,15 @@ As contas internas com saldo e bloqueio zerados são removidas automaticamente.
 
 A API renova o Bearer Token automaticamente em 2 etapas:
 1. **Google OAuth2**: `GOOGLE_REFRESH_TOKEN` → novo `access_token` (sem `client_secret`)
-2. **RecargaPay login**: `grant_type=google_access_token` → novo Bearer Token (~24h)
+2. **RecargaPay login**: `grant_type=google_access_token`, CPF e formulário de dispositivo do Python → novo Bearer Token (~24h)
 
-Nenhuma intervenção manual é necessária enquanto o `GOOGLE_REFRESH_TOKEN` estiver válido.
+A renovação acontece sob demanda antes de usar uma sessão ausente ou a menos de
+cinco minutos de expirar. Consultas que recebem HTTP 401/403 renovam a sessão e são
+repetidas uma vez com o novo bearer. A compra que efetiva o pagamento não é repetida.
+O processo atualiza o token em memória; após reiniciar, pode obter outra sessão a
+partir do mesmo refresh Google, sem preencher o bearer manualmente.
+O refresh Google pode ser revogado; a renovação depende de ele continuar válido e
+de o provedor aceitar o login.
 
 
 ## Segurança do serviço

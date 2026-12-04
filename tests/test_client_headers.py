@@ -55,8 +55,8 @@ class ClientHeadersTest(unittest.TestCase):
             self.assertEqual(headers["user-agent"], core.USER_AGENT)
             self.assertEqual(headers["x-threeds2-sdk-version"], core.THREEDS2_SDK_VERSION)
             self.assertEqual(headers["content-type"], "application/x-www-form-urlencoded;charset=UTF-8")
-            self.assertNotIn("authorization", headers)
-            self.assertNotIn("x-user", headers)
+            self.assertEqual(headers["authorization"], "Bearer ")
+            self.assertEqual(headers["x-user"], core.USER_ID)
             self.assertEqual(core.session.headers["authorization"], "Bearer renewed-test-token")
 
     def test_payment_fingerprint_uses_the_browser_user_agent(self):

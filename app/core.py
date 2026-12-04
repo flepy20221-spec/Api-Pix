@@ -10,6 +10,7 @@ import os
 import time
 import logging
 import re
+from threading import RLock
 from datetime import datetime
 from typing import Optional
 
@@ -25,7 +26,7 @@ log = logging.getLogger(__name__)
 
 BEARER_TOKEN          = os.getenv("BEARER_TOKEN", "")
 RECARGA_REFRESH_TOKEN = os.getenv("RECARGA_REFRESH_TOKEN", "")
-BEARER_EXPIRES        = int(os.getenv("BEARER_EXPIRES", "0"))
+BEARER_EXPIRES        = int(os.getenv("BEARER_EXPIRES", "0") or "0")
 
 USER_ID        = os.getenv("USER_ID", "")
 CLIENT_ID      = os.getenv("CLIENT_ID", "")
@@ -42,6 +43,7 @@ GEO_LON        = float(os.getenv("GEO_LON", "0"))
 
 GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_REFRESH_TOKEN = os.getenv("GOOGLE_REFRESH_TOKEN", "")
+LOGIN_CPF            = os.getenv("LOGIN_CPF", "")
 
 FIREBASE_API_KEY    = os.getenv("FIREBASE_API_KEY", "")
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "")
@@ -84,6 +86,7 @@ _state = {
     "login_count":            0,
     "last_login":             None,
 }
+_auth_lock = RLock()
 
 
 def _client_headers() -> dict:
@@ -124,15 +127,21 @@ session = _make_session()
 # ==============================================================================
 
 def bearer_expirado() -> bool:
-    return (time.time() * 1000) >= (_state["bearer_expires"] - 300_000)
+    return not _state["bearer_token"] or (time.time() * 1000) >= (_state["bearer_expires"] - 300_000)
 
 
 def renovar_bearer_token() -> str:
+    """Renova a sessão pelo refresh Google, serializando trocas de credenciais."""
+    with _auth_lock:
+        return _renovar_bearer_token()
+
+
+def _renovar_bearer_token() -> str:
     """
     Renova o Bearer Token em 2 etapas:
     1. Google OAuth2 refresh_token → novo access_token
     2. RecargaPay /users/login com google_access_token → novo Bearer Token
-    Confirmado e testado em 2026-09-12. client_secret = client_id.
+    Formulário de login do recargapay_api.py (captura de 2026-12-04).
     """
     log.info("[Auth] Renovando Bearer Token...")
 
@@ -152,7 +161,7 @@ def renovar_bearer_token() -> str:
 
     google_access_token = g_resp.json()["access_token"]
     _state["google_access_token"] = google_access_token
-    _state["google_token_expiry"] = int(time.time()) + 3599
+    _state["google_token_expiry"] = int(time.time()) + int(g_resp.json().get("expires_in", 3599))
     log.info("[Auth] Google access_token renovado.")
 
     # Etapa 2: RecargaPay login
@@ -167,14 +176,26 @@ def renovar_bearer_token() -> str:
             "grant_type":           "google_access_token",
             "google_access_token":  google_access_token,
             "client_id":            CLIENT_ID,
-            "client_secret":        CLIENT_ID,
             "device_id":            DEVICE_ID,
             "device_ids":           device_ids_json,
+            "cpf":                  LOGIN_CPF,
+            "user_data":            "true",
+            "extra_info":           json.dumps({"geo": _extra_info()["geo"]}),
+            "dc":                   "",
+            "kid":                  "",
+            "login_only":           "true",
+            "flow":                 "LOGIN",
+            "terms_and_conditions": "general-terms,privacy-policy,cc-and-specific-terms",
+            "hiddenAttributes":     "status-message,features",
+            "source":               "conflict",
         },
         headers={
             **_client_headers(),
-            "referer":             "https://recargapay.com.br/login/method",
-            "x-screen":            "/login/method",
+            # O login inicial do Python identifica a conta sem reutilizar o bearer antigo.
+            "x-user":              USER_ID,
+            "authorization":       "Bearer ",
+            "referer":             "https://recargapay.com.br/login/conflict",
+            "x-screen":            "/login/conflict",
             "content-type":        "application/x-www-form-urlencoded;charset=UTF-8",
         },
         timeout=15,
@@ -200,9 +221,10 @@ def renovar_bearer_token() -> str:
 
 def _ensure_auth():
     """Garante que o Bearer Token está válido antes de qualquer chamada."""
-    if bearer_expirado():
-        log.warning("[Auth] Token expirado — renovando proativamente...")
-        renovar_bearer_token()
+    with _auth_lock:
+        if bearer_expirado():
+            log.warning("[Auth] Token ausente ou expirando — renovando proativamente...")
+            renovar_bearer_token()
 
 
 def _check_401(r: requests.Response):
@@ -213,10 +235,13 @@ def _check_401(r: requests.Response):
 
 def _request_with_auth_retry(send):
     """Repeat a pre-purchase request once after an expired bearer token."""
+    generation = _state["login_count"]
     response = send()
-    if response.status_code == 401:
-        log.warning("[Auth] HTTP 401 — renovando token e repetindo consulta...")
-        renovar_bearer_token()
+    if response.status_code in (401, 403):
+        with _auth_lock:
+            if _state["login_count"] == generation:
+                log.warning("[Auth] HTTP %s — renovando token e repetindo consulta...", response.status_code)
+                renovar_bearer_token()
         response = send()
     return response
 
