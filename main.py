@@ -35,7 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.routers import pix_router, status_router
-from app.core import PixError, _ensure_auth
+from app.core import PixError, _ensure_auth, get_balance
 
 # ==============================================================================
 # LOGGING
@@ -58,6 +58,12 @@ def _initialize_session():
     except Exception as exc:
         # A falha HTTP já foi registrada pelo core com metadados sanitizados.
         log.warning("[Auth] Inicialização da sessão pendente (%s)", type(exc).__name__)
+        return
+    try:
+        get_balance()
+        log.info("[Wallet] Consulta inicial de saldo RecargaPay concluída.")
+    except Exception as exc:
+        log.warning("[Wallet] Consulta inicial de saldo pendente (%s)", type(exc).__name__)
 
 
 @asynccontextmanager

@@ -45,8 +45,8 @@ Não configure `BEARER_TOKEN`, `RECARGA_REFRESH_TOKEN` ou `BEARER_EXPIRES` no Ra
 esses valores antigos são ignorados pelo código.
 
 O proxy de autenticação usa `RECARGA_PROXY_HOST`, `RECARGA_PROXY_PORT`,
-`RECARGA_PROXY_USERNAME` e `RECARGA_PROXY_PASSWORD`. Ele é aplicado somente ao
-login/re-login RecargaPay. O refresh Google e as consultas/pagamentos usam conexão
+`RECARGA_PROXY_USERNAME` e `RECARGA_PROXY_PASSWORD`. Ele é aplicado às chamadas da
+RecargaPay, incluindo login, saldo e operações PIX. O refresh Google usa conexão
 direta. Não configure `HTTPS_PROXY` global para esse fluxo.
 
 ## Exemplo de uso
@@ -163,10 +163,12 @@ A API renova o Bearer Token automaticamente em 2 etapas:
 1. **Google OAuth2**: `GOOGLE_REFRESH_TOKEN` → novo `access_token` (sem `client_secret`)
 2. **RecargaPay login**: `grant_type=google_access_token`, CPF e formulário de dispositivo do Python → novo Bearer Token (~24h)
 
-A inicialização tenta gerar a sessão em segundo plano e registra recusas do
-provedor sem gravar tokens nos logs. A sessão é reaproveitada até a expiração.
+A inicialização gera a sessão e consulta o saldo em segundo plano, registrando
+o resultado sem expor tokens ou valores financeiros. A sessão é reaproveitada até a expiração.
 Quando o bearer está ausente ou expirado, a API gera outra sessão. Nos HTTP 401/403, consultas refazem a cadeia Google e são
 repetidas uma única vez com o bearer novo. O refresh direto RecargaPay não é usado.
+Um 403 HTML identificado como bloqueio CloudFront/Cloudflare é registrado sem
+refazer o login: ele não é tratado como expiração do bearer.
 Cada processo inicia com a sessão vazia e guarda o bearer gerado em memória para
 as chamadas seguintes. `/status/renew` permite solicitar outra sessão pela mesma
 cadeia Google. O login envia o bearer atual nos cabeçalhos, como o Python.

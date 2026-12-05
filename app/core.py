@@ -42,7 +42,7 @@ GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_REFRESH_TOKEN = os.getenv("GOOGLE_REFRESH_TOKEN", "")
 LOGIN_CPF            = os.getenv("LOGIN_CPF", "")
 
-# Proxy exclusivo do login/re-login RecargaPay.
+# Proxy das chamadas RecargaPay; o Google usa a conexão direta.
 RECARGA_PROXY_HOST     = os.getenv("RECARGA_PROXY_HOST", "").strip()
 RECARGA_PROXY_PORT     = os.getenv("RECARGA_PROXY_PORT", "823").strip()
 RECARGA_PROXY_USERNAME = os.getenv("RECARGA_PROXY_USERNAME", "")
@@ -114,11 +114,28 @@ def _client_headers() -> dict:
     }
 
 
+def _recarga_proxies():
+    if not RECARGA_PROXY_HOST:
+        return None
+    if not RECARGA_PROXY_USERNAME or not RECARGA_PROXY_PASSWORD:
+        raise RuntimeError("Configuração do proxy RecargaPay incompleta")
+    try:
+        port = int(RECARGA_PROXY_PORT)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise RuntimeError("Porta do proxy RecargaPay inválida") from None
+    username = quote(RECARGA_PROXY_USERNAME, safe="")
+    password = quote(RECARGA_PROXY_PASSWORD, safe="")
+    url = f"http://{username}:{password}@{RECARGA_PROXY_HOST}:{port}"
+    return {"http": url, "https": url}
+
+
 def _make_session() -> requests.Session:
     s = requests.Session()
-    # Consultas, preparação e compra usam a conexão direta, inclusive durante
-    # a migração de uma antiga configuração global HTTPS_PROXY.
+    # O proxy é exclusivo da sessão RecargaPay, sem configuração global.
     s.trust_env = False
+    s.proxies.update(_recarga_proxies() or {})
     s.headers.update(_client_headers())
     s.headers.update({
         "authorization":       f"Bearer {_state['bearer_token']}",
@@ -139,23 +156,6 @@ def bearer_expirado() -> bool:
         bool(_state["bearer_expires"])
         and time.time() * 1000 >= _state["bearer_expires"]
     )
-
-
-def _login_proxies():
-    if not RECARGA_PROXY_HOST:
-        return None
-    if not RECARGA_PROXY_USERNAME or not RECARGA_PROXY_PASSWORD:
-        raise RuntimeError("Configuração do proxy de login RecargaPay incompleta")
-    try:
-        port = int(RECARGA_PROXY_PORT)
-        if not 1 <= port <= 65535:
-            raise ValueError
-    except ValueError:
-        raise RuntimeError("Porta do proxy de login RecargaPay inválida") from None
-    username = quote(RECARGA_PROXY_USERNAME, safe="")
-    password = quote(RECARGA_PROXY_PASSWORD, safe="")
-    url = f"http://{username}:{password}@{RECARGA_PROXY_HOST}:{port}"
-    return {"http": url, "https": url}
 
 
 def renovar_bearer_token() -> str:
@@ -287,7 +287,7 @@ def _renovar_bearer_token() -> str:
     log.info("[Auth] Google access_token renovado.")
 
     # Etapa 2: RecargaPay login
-    proxies = _login_proxies()
+    proxies = _recarga_proxies()
     log.info("[Auth] Conexão do login RecargaPay: %s", "proxy" if proxies else "direta")
     try:
         login_resp = requests.post(
@@ -326,12 +326,26 @@ def _request_with_auth_retry(send):
     _ensure_auth()
     generation = _state["login_count"]
     response = send()
+    if _log_access_block(response):
+        return response
     if response.status_code in (401, 403):
         with _auth_lock:
             if _state["login_count"] == generation:
                 renovar_bearer_token()
         response = send()
+        _log_access_block(response)
     return response
+
+
+def _log_access_block(response: requests.Response) -> bool:
+    """Um bloqueio HTML da borda não invalida o bearer guardado em memória."""
+    if response.status_code != 403 or "text/html" not in response.headers.get("content-type", ""):
+        return False
+    edge = (response.headers.get("server", "") + " " + response.headers.get("via", "")).lower()
+    if "cloudfront" not in edge and "cloudflare" not in edge and not response.headers.get("cf-ray"):
+        return False
+    _auth_failure("Requisição RecargaPay bloqueada", response)
+    return True
 
 
 # ==============================================================================
