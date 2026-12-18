@@ -1,7 +1,8 @@
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional, List
+from pydantic import AfterValidator, BaseModel, Field, field_validator
+from typing import Annotated, Optional, List
 from enum import Enum
 
+from app.utils.money import normalize_amount
 from app.utils.pix_keys import normalize_pix_key_value
 
 
@@ -17,10 +18,13 @@ class KeyType(str, Enum):
 # REQUESTS
 # ==============================================================================
 
+PixAmount = Annotated[str, AfterValidator(normalize_amount)]
+
+
 class PixKeyRequest(BaseModel):
     key_type:       KeyType = Field(..., description="Tipo da chave PIX: CPF, CNPJ, PHONE, EMAIL ou EVP")
     key_value:      str     = Field(..., description="Valor da chave PIX")
-    amount:         str     = Field("0.01", description="Valor em BRL (ex: '10.00')")
+    amount:         PixAmount = Field(..., description="Valor em BRL (ex: '10.00')")
     payment_method: str     = Field("WALLET", description="Método de pagamento: WALLET ou ID do cartão")
     description:    Optional[str] = Field(None, description="Mensagem/descrição visível no comprovante (opcional)")
 
@@ -47,7 +51,7 @@ class PixKeyRequest(BaseModel):
 class PixContactRequest(BaseModel):
     person_id:      str = Field(..., description="personId do contato RecargaPay")
     account_id:     str = Field(..., description="accountId do contato RecargaPay")
-    amount:         str = Field("0.01", description="Valor em BRL")
+    amount:         PixAmount = Field(..., description="Valor em BRL")
     payment_method: str = Field("WALLET", description="Método de pagamento")
     description:    Optional[str] = Field(None, description="Mensagem/descrição visível no comprovante (opcional)")
 

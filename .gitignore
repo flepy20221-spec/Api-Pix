@@ -9,3 +9,7 @@ dist/
 build/
 .DS_Store
 *.log
+
+# Diário local de pagamentos
+*.sqlite3
+*.sqlite3-*

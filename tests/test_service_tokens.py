@@ -2,9 +2,10 @@ import unittest
 from unittest.mock import patch
 
 from main import _valid_service_token
+from tests.journal_case import JournalCase
 
 
-class ServiceTokenTest(unittest.TestCase):
+class ServiceTokenTest(JournalCase):
     def test_cashpix_coinpix_and_pupuia_tokens_are_independently_accepted(self):
         with patch.dict("os.environ", {
             "PIX_API_TOKEN": "cashpix-secret",

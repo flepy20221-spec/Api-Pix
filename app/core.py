@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Optional
 from urllib.parse import quote
 
+from app.utils.money import normalize_amount
 from app.utils.pix_keys import normalize_pix_key_value
 
 import requests
@@ -384,13 +385,36 @@ def _extra_info() -> dict:
 
 
 def _parse_body(data: dict) -> dict:
+    """Preserva a conclusão da consulta, inclusive quando body é JSON serializado."""
+    if not isinstance(data, dict):
+        return {}
     body = data.get("body", data)
     if isinstance(body, str):
         try:
             body = json.loads(body)
-        except Exception:
-            pass
-    return body
+        except ValueError:
+            return {}
+    if not isinstance(body, dict):
+        return {}
+    result = dict(body)
+    result["done"] = data.get("done") is True and body.get("done", True) is True
+    if "body" in data:
+        for field in ("action", "status", "title", "orderId", "callToActions", "currency"):
+            if field in data:
+                result.setdefault(field, data[field])
+        for field in ("title", "orderId", "currency"):
+            if data.get(field) and body.get(field) and str(data[field]) != str(body[field]):
+                result["done"] = False
+        if data.get("success") is False:
+            result["success"] = False
+        # Um envelope de erro ou autenticação não deve virar uma aprovação.
+        if str(data.get("action", "")).strip().lower() == "require-pin":
+            result["action"] = "require-pin"
+        if "status" in data and "status" in body:
+            outer = str(data["status"]).strip().lower()
+            if outer != str(body["status"]).strip().lower() and outer not in ("", "200"):
+                result["done"] = False
+    return result
 
 
 def build_integrity_hash(key_value: str) -> str:
@@ -631,6 +655,7 @@ def post_pix_payment_by_key(
 
 
 def create_shopping_cart(pix_id: str, amount: str, currency: str = "BRL", description: str = None) -> dict:
+    amount = normalize_amount(amount)
     pix_payment_data = {
         "id":         pix_id,
         "amount":     amount,
@@ -704,7 +729,10 @@ def execute_purchase(cart_id: str, pin: str = None) -> dict:
                    ctype="application/x-www-form-urlencoded;charset=UTF-8",
                    pin=pin or PIN_CODE),
         timeout=30,
+        allow_redirects=False,  # Um 307/308 não pode reenviar a compra.
     )
+    if 300 <= r.status_code < 400:
+        raise requests.HTTPError("Redirecionamento da compra recusado.", response=r)
     r.raise_for_status()
     return r.json()
 
@@ -712,7 +740,7 @@ def execute_purchase(cart_id: str, pin: str = None) -> dict:
 def poll_status(cart_id: str, run_id: str, max_attempts: int = 20, interval: float = 3.0) -> dict:
     url = f"{BASE_URL}/api/v2/users/me/shopping-carts/{cart_id}/purchases/{run_id}"
     data = {}
-    for _ in range(max_attempts):
+    for attempt in range(max_attempts):
         r = _request_with_auth_retry(lambda: session.get(
             url,
             headers=_h("https://recargapay.com.br/user/retry-redirection",
@@ -721,9 +749,10 @@ def poll_status(cart_id: str, run_id: str, max_attempts: int = 20, interval: flo
         ))
         r.raise_for_status()
         data = r.json()
-        if data.get("done", False):
+        if data.get("done") is True:
             return data
-        time.sleep(interval)
+        if attempt + 1 < max_attempts:
+            time.sleep(interval)
     return data
 
 
@@ -743,147 +772,101 @@ def get_raf_context() -> dict:
 # FLUXOS COMPLETOS
 # ==============================================================================
 
-def fluxo_pix_por_chave(
-    key_type: str,
-    key_value: str,
-    amount: str,
-    payment_method: str = "WALLET",
-    integrity_hash: str = None,
-    description: str = None,
-    on_purchase=None,
-) -> dict:
-    """Executa o fluxo completo de pagamento PIX por chave."""
-    # Only the purchase endpoint can move money. A preparation failure is safe
-    # to release for a later admin attempt; any exception once purchase starts
-    # remains uncertain and must be reconciled without another payment call.
-    stage = "normalize_key"
+def _reference(data: dict, key: str) -> str:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("Referência do provedor ausente.")
+    ref = str(value).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", ref) or ref.lower() in {"unknown", "null", "0", "none"}:
+        raise ValueError("Referência do provedor inválida.")
+    return ref
+
+
+def _pay(*, amount, payment_method, description, integrity_hash,
+         before_purchase, on_purchase, key_type=None, key_value=None,
+         person_id=None, account_id=None):
+    """Só os erros de preparação garantem que nenhuma compra foi enviada."""
+    by_key = key_type is not None
+    stage = "amount"
     try:
-        key_value = normalize_pix_key_value(key_type, key_value)
+        amount = normalize_amount(amount)
+        if by_key:
+            stage = "normalize_key"
+            key_value = normalize_pix_key_value(key_type, key_value)
         stage = "authentication"
         _ensure_auth()
-
-        # Mobile UI bootstrap is unused by PIX and can be denied to server IPs.
-        # Authenticate through the PIX/PIN endpoints before preparing a payment.
         stage = "pin_read"
         pins = get_pins()
         if pins.get("statusCode", -1) not in (-1, 0, None):
             log.warning("[PIX] Unexpected PIN read status")
-
+        if not by_key:
+            stage = "contacts"
+            get_pix_contact_overview()
+            get_pix_keys()
         stage = "participants"
         get_pix_participants()
-
         stage = "recipient_lookup"
-        pix = post_pix_payment_by_key(key_type, key_value, integrity_hash)
-        pix_id = pix["id"]
-
+        if by_key:
+            pix = post_pix_payment_by_key(key_type, key_value, integrity_hash)
+        else:
+            pix = post_pix_payment_by_contact(person_id, account_id, integrity_hash)
+        pix_id = _reference(pix, "id")
         stage = "shopping_cart"
         cart = create_shopping_cart(pix_id, amount, description=description)
-        cart_id = cart["id"]
-
+        cart_id = _reference(cart, "id")
         stage = "payment_method"
+        if not by_key:
+            get_creditcards()
         set_payment_method(cart_id, payment_method)
-
         stage = "pin_verification"
-        pin_result = get_pins(pin=PIN_CODE)
-        if pin_result.get("statusCode", -1) != 0:
-            raise PixError(
-                code="invalid_pin",
-                title="PIN inválido",
-                message="Validação do PIN falhou.",
-                status_code=400,
-            )
-
+        if get_pins(pin=PIN_CODE).get("statusCode", -1) != 0:
+            raise PixError(code="invalid_pin", title="PIN inválido",
+                           message="Validação do PIN falhou.", status_code=400)
         stage = "risk_session"
         post_sr_session()
+        stage = "journal"
+        if before_purchase:
+            before_purchase(cart_id, pix_id)
     except Exception as exc:
         raise PixPreparationError(stage, exc) from exc
 
+    # A partir daqui, inclusive em caso de timeout, só se pode consultar a compra.
     purchase = execute_purchase(cart_id, pin=PIN_CODE)
-    run_id   = purchase["runId"]
+    run_id = _reference(purchase, "runId")
     if on_purchase:
         on_purchase(cart_id, run_id, pix_id)
-
-    # A purchase request has already reached the provider. Never submit it a
-    # second time just because a poll still reports an authentication step;
-    # expose that state as nonterminal for manual reconciliation instead.
-    result = poll_status(cart_id, run_id)
-    body   = _parse_body(result)
-
+    body = _parse_body(poll_status(cart_id, run_id))
     return {
-        "success":        True,
-        "pix_id":         pix_id,
-        "cart_id":        cart_id,
-        "run_id":         run_id,
-        "key_type":       key_type,
-        "key_value":      key_value,
-        "amount":         amount,
+        "success": True,
+        "pix_id": pix_id,
+        "cart_id": cart_id,
+        "run_id": run_id,
+        "key_type": key_type,
+        "key_value": key_value,
+        "person_id": person_id,
+        "account_id": account_id,
+        "amount": amount,
         "payment_method": payment_method,
-        "description":    description,
-        "receiver":       pix.get("receiver", {}),
-        "result":         body,
-        "timestamp":      datetime.utcnow().isoformat(),
+        "description": description,
+        "receiver": pix.get("receiver", {}),
+        "result": body,
+        "timestamp": datetime.utcnow().isoformat(),
     }
+
+
+def fluxo_pix_por_chave(
+    key_type: str, key_value: str, amount: str, payment_method: str = "WALLET",
+    integrity_hash: str = None, description: str = None, on_purchase=None, before_purchase=None,
+) -> dict:
+    return _pay(key_type=key_type, key_value=key_value, amount=amount,
+                payment_method=payment_method, integrity_hash=integrity_hash,
+                description=description, before_purchase=before_purchase, on_purchase=on_purchase)
 
 
 def fluxo_pix_por_contato(
-    person_id: str = RECEIVER_PERSON_ID,
-    account_id: str = RECEIVER_ACCOUNT_ID,
-    amount: str = "0.01",
-    payment_method: str = "WALLET",
-    integrity_hash: str = None,
-    description: str = None,
+    person_id: str, account_id: str, amount: str, payment_method: str = "WALLET",
+    integrity_hash: str = None, description: str = None, on_purchase=None, before_purchase=None,
 ) -> dict:
-    """Executa o fluxo completo de pagamento PIX por contato recente."""
-    _ensure_auth()
-
-    get_pins()
-    get_pix_contact_overview()
-    get_pix_keys()
-    get_pix_participants()
-
-    pix = post_pix_payment_by_contact(person_id, account_id, integrity_hash)
-    pix_id  = pix["id"]
-
-    cart    = create_shopping_cart(pix_id, amount, description=description)
-    cart_id = cart["id"]
-
-    get_creditcards()
-    set_payment_method(cart_id, payment_method)
-
-    pin_result = get_pins(pin=PIN_CODE)
-    if pin_result.get("statusCode", -1) != 0:
-        raise PixError(
-            code="invalid_pin",
-            title="PIN inválido",
-            message=f"Validação do PIN falhou: {pin_result}",
-            status_code=400,
-        )
-
-    post_sr_session()
-
-    purchase = execute_purchase(cart_id, pin=PIN_CODE)
-    run_id   = purchase["runId"]
-
-    # Do not issue a second purchase after a nonterminal response. A pending
-    # authentication state must be reconciled without repeating the side effect.
-    result = poll_status(cart_id, run_id)
-    body   = _parse_body(result)
-
-    get_raf_context()
-
-    return {
-        "success":        True,
-        "pix_id":         pix_id,
-        "cart_id":        cart_id,
-        "run_id":         run_id,
-        "person_id":      person_id,
-        "account_id":     account_id,
-        "amount":         amount,
-        "payment_method": payment_method,
-        "description":    description,
-        "receiver":       pix.get("receiver", {}),
-        "result":         body,
-        "timestamp":      datetime.utcnow().isoformat(),
-    }
-
-
+    return _pay(person_id=person_id, account_id=account_id, amount=amount,
+                payment_method=payment_method, integrity_hash=integrity_hash,
+                description=description, before_purchase=before_purchase, on_purchase=on_purchase)

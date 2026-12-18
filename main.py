@@ -170,22 +170,29 @@ async def generic_error_handler(request: Request, exc: Exception):
 # MIDDLEWARE — log de requisições
 # ==============================================================================
 
+def _service_client(presented: str) -> str | None:
+    if not presented:
+        return None
+    for client, setting in (
+        ("cashpix", "PIX_API_TOKEN"),
+        ("coinpix", "COINPIX_PIX_API_TOKEN"),
+        ("pupuia", "PUPUIA_PIX_API_TOKEN"),
+    ):
+        expected = os.getenv(setting, "").strip()
+        if expected and hmac.compare_digest(presented.encode(), expected.encode()):
+            return client
+    return None
+
+
 def _valid_service_token(presented: str) -> bool:
-    """Accept each configured wallet client with its own service secret."""
-    candidates = (
-        os.getenv("PIX_API_TOKEN", "").strip(),
-        os.getenv("COINPIX_PIX_API_TOKEN", "").strip(),
-        os.getenv("PUPUIA_PIX_API_TOKEN", "").strip(),
-    )
-    return bool(presented) and any(
-        hmac.compare_digest(presented, candidate)
-        for candidate in candidates if candidate
-    )
+    return _service_client(presented) is not None
 
 
 @app.middleware("http")
 async def request_context_auth_and_logging(request: Request, call_next):
-    supplied_id = request.headers.get("x-request-id", "")
+    supplied_id = request.headers.get("x-request-id")
+    if supplied_id is None:
+        supplied_id = request.headers.get("idempotency-key", request.headers.get("x-cashpix-withdrawal-id", ""))
     try:
         request_id = str(uuid.UUID(supplied_id))
     except (ValueError, AttributeError):
@@ -211,7 +218,8 @@ async def request_context_auth_and_logging(request: Request, call_next):
             return response
         authorization = request.headers.get("authorization", "")
         presented = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-        if not _valid_service_token(presented):
+        request.state.pix_client = _service_client(presented)
+        if request.state.pix_client is None:
             response = JSONResponse(status_code=401, content={
                 "error": True,
                 "code": "unauthorized",

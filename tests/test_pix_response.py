@@ -6,6 +6,7 @@ from app.routers.pix import (
     _format_lookup_response,
     _format_pix_response,
 )
+from tests.journal_case import JournalCase
 
 
 class PixResponseTest(unittest.TestCase):
@@ -31,6 +32,7 @@ class PixResponseTest(unittest.TestCase):
                 },
             },
             "result": {
+                "done": True,
                 "status": 101,
                 "title": "Prontinho! Pix feito.",
                 "currency": "BRL",
@@ -136,13 +138,13 @@ class PixKeyNormalizationTest(unittest.TestCase):
     def test_normalizes_formatted_cpf_before_use(self):
         from app.models.schemas import PixKeyRequest
 
-        request = PixKeyRequest(key_type="CPF", key_value="123.456.789-09")
+        request = PixKeyRequest(amount="1.00", key_type="CPF", key_value="123.456.789-09")
         self.assertEqual(request.key_value, "12345678909")
 
     def test_normalizes_formatted_cnpj_before_use(self):
         from app.models.schemas import PixKeyRequest
 
-        request = PixKeyRequest(key_type="CNPJ", key_value="11.222.333/0001-81")
+        request = PixKeyRequest(amount="1.00", key_type="CNPJ", key_value="11.222.333/0001-81")
         self.assertEqual(request.key_value, "11222333000181")
 
     def test_rejects_invalid_cpf_or_cnpj_check_digits(self):
@@ -151,7 +153,7 @@ class PixKeyNormalizationTest(unittest.TestCase):
 
         for key_type, key_value in (("CPF", "123.456.789-00"), ("CNPJ", "11.222.333/0001-80")):
             with self.subTest(key_type=key_type), self.assertRaises(ValidationError):
-                PixKeyRequest(key_type=key_type, key_value=key_value)
+                PixKeyRequest(amount="1.00", key_type=key_type, key_value=key_value)
 
     def test_normalizes_key_before_integrity_hash_and_provider_request(self):
         from unittest.mock import patch
@@ -281,7 +283,7 @@ class PixUncertainOutcomeTest(unittest.TestCase):
             "success": True,
             "amount": "1.00",
             "receiver": {},
-            "result": {"status": "failed", "title": ""},
+            "result": {"status": "failed", "done": True, "title": ""},
         })
         self.assertFalse(formatted["success"])
         self.assertTrue(formatted["retry_safe"])
@@ -300,7 +302,7 @@ class PixUncertainOutcomeTest(unittest.TestCase):
         self.assertFalse(detail["retry_safe"])
         self.assertEqual(detail["request_id"], "3b241101-e2bb-4255-8caf-4136c566a962")
 
-class PixApiAuthTest(unittest.TestCase):
+class PixApiAuthTest(JournalCase):
     def test_sensitive_endpoints_fail_closed_without_service_token(self):
         import os
         from unittest.mock import patch
@@ -336,7 +338,7 @@ class PixApiAuthTest(unittest.TestCase):
             with patch("app.routers.pix.fluxo_pix_por_chave", side_effect=RuntimeError("PRIVATE-ERROR-CONTENT")):
                 response = TestClient(app).post(
                     "/pix/key",
-                    headers={"Authorization": "Bearer unit-test-token"},
+                    headers={"Authorization": "Bearer unit-test-token", "X-Request-ID": self.attempt},
                     json={"key_type": "CPF", "key_value": "123.456.789-09", "amount": "1.00"},
                 )
         self.assertEqual(response.status_code, 500)
@@ -362,7 +364,7 @@ class PixApiAuthTest(unittest.TestCase):
              patch.object(core, "execute_purchase") as purchase:
             response = TestClient(app).post(
                 "/pix/key",
-                headers={"Authorization": "Bearer unit-test-token"},
+                headers={"Authorization": "Bearer unit-test-token", "X-Request-ID": self.attempt},
                 json={"key_type": "CPF", "key_value": "123.456.789-09", "amount": "1.00"},
             )
         self.assertEqual(response.status_code, 503)
@@ -392,7 +394,7 @@ class PixApiAuthTest(unittest.TestCase):
              patch.object(core, "execute_purchase") as purchase:
             response = TestClient(app).post(
                 "/pix/key",
-                headers={"Authorization": "Bearer unit-test-token"},
+                headers={"Authorization": "Bearer unit-test-token", "X-Request-ID": self.attempt},
                 json={"key_type": "EMAIL", "key_value": "email@example.com", "amount": "2.04"},
             )
         self.assertEqual(response.status_code, 503)
@@ -422,7 +424,7 @@ class PixApiAuthTest(unittest.TestCase):
              patch.object(core, "execute_purchase", side_effect=RuntimeError("timeout")) as purchase:
             response = TestClient(app).post(
                 "/pix/key",
-                headers={"Authorization": "Bearer unit-test-token"},
+                headers={"Authorization": "Bearer unit-test-token", "X-Request-ID": self.attempt},
                 json={"key_type": "CPF", "key_value": "123.456.789-09", "amount": "1.00"},
             )
         self.assertEqual(response.status_code, 500)

@@ -12,7 +12,8 @@ API de automação de pagamentos PIX via RecargaPay, construída com **FastAPI**
 | `POST` | `/status/renew` | Renovar Bearer Token manualmente |
 | `POST` | `/pix/key` | Pagar PIX por chave (CPF/CNPJ/PHONE/EMAIL/EVP) |
 | `POST` | `/pix/contact` | Pagar PIX por contato recente |
-| `GET`  | `/pix/history` | Histórico de transações |
+| `GET`  | `/pix/history` | Histórico persistente do cliente autenticado |
+| `POST` | `/pix/payment-review` | Conferir uma compra CashPix existente |
 | `GET`  | `/pix/contacts` | Listar contatos recentes |
 | `GET`  | `/pix/keys` | Listar chaves PIX da conta |
 | `GET`  | `/pix/balance` | Consultar saldo da carteira |
@@ -26,7 +27,29 @@ API de automação de pagamentos PIX via RecargaPay, construída com **FastAPI**
 1. Acesse [railway.app](https://railway.app) e crie um novo projeto
 2. Selecione **"Deploy from GitHub repo"** e escolha este repositório
 3. Em **Settings > Variables**, adicione as variáveis do `.env.example`
-4. O Railway detecta automaticamente o `railway.toml` e faz o build
+4. Anexe um [volume persistente](https://docs.railway.com/volumes) ao serviço, por exemplo em `/data`. Use uma única instância com acesso ao mesmo arquivo SQLite.
+5. Confira a configuração do diário e os identificadores enviados pelos clientes antes de habilitar pagamentos.
+
+### Atualização de uma instalação existente
+
+Pause o envio de pagamentos e aguarde as compras em andamento terminarem.
+Antes de trocar o contêiner, preserve uma cópia consistente do diário anterior.
+Na configuração antiga, o arquivo padrão era `/tmp/cashpix-review.sqlite3`.
+Se houver registros, copie o banco para o volume com o serviço sem gravações,
+preserve o original e verifique as tentativas pendentes antes de retomar o tráfego.
+O código lê a tabela anterior `cashpix_purchases` para revisão e bloqueio de
+duplicatas. O histórico antigo que existia apenas em memória não pode ser recuperado
+desse arquivo. Se o diário foi perdido, confira os saques diretamente com o provedor
+antes de liberar novas tentativas.
+
+Em Railway, a aplicação usa `RAILWAY_VOLUME_MOUNT_PATH/cashpix-review.sqlite3`.
+Um caminho definido em `CASHPIX_REVIEW_JOURNAL_PATH` precisa estar no volume.
+Sem o volume, o serviço recusa pagamentos com HTTP 503. O endpoint `/health`
+indica que o processo está ativo. Teste também `GET /pix/history` com autenticação
+para verificar o diário. Fora do Railway, o padrão é
+`~/.api-pix/cashpix-review.sqlite3`. Restrinja o acesso ao banco e aos backups,
+pois o histórico contém dados dos destinatários. Não apague registros para
+liberar uma operação incerta.
 
 ## Variáveis de Ambiente Obrigatórias
 
@@ -49,17 +72,73 @@ O proxy de autenticação usa `RECARGA_PROXY_HOST`, `RECARGA_PROXY_PORT`,
 RecargaPay, incluindo login, saldo e operações PIX. O refresh Google usa conexão
 direta. Não configure `HTTPS_PROXY` global para esse fluxo.
 
-## Exemplo de uso
+## Envio e conferência de pagamentos
+
+As duas rotas de pagamento exigem `amount` como texto, positivo, em reais, com
+até oito dígitos inteiros e até duas casas decimais. A API converte `"10"` e
+`"10.0"` em `"10.00"`. Um valor ausente, zero, negativo ou com frações de
+centavo recebe HTTP 422 antes da criação do carrinho.
+
+Gere e salve um UUID por tentativa no cliente **antes** de chamar a API. Use-o
+em `Idempotency-Key` e reutilize-o se houver reenvio. Na ausência desse cabeçalho,
+a API usa `X-Request-ID` e, como último recurso para CashPix, o UUID do saque.
+Não dependa de IDs gerados por proxies. Um novo identificador para a mesma
+operação pode gerar outro Pix se não houver um saque vinculado.
+
+Para CashPix envie também o UUID do saque em `X-CashPix-Withdrawal-ID`.
+Uma reserva bloqueia outras tentativas desse saque enquanto ele estiver em
+preparação, em processamento, com resultado incerto ou aprovado. Guarde o UUID
+da tentativa para a revisão. Outros clientes usam somente o identificador da
+tentativa e consultam seu próprio histórico.
+
+| Resultado | Ação do cliente |
+|---|---|
+| `success=true` e `completed` | Registrar a confirmação. A API exige conclusão, status de sucesso, referência do Pix e pedido ou comprovante válido. |
+| HTTP 409 | A tentativa ou o saque já está registrado. Confira a operação existente. |
+| `uncertain=true`, `pending_authentication`, timeout ou resposta ausente | Suspender o reenvio e conferir a operação com o provedor. |
+| Falha de preparação com `retry_safe=true` | Corrigir a causa e reutilizar a tentativa. A compra ainda não foi enviada. |
+| Recusa final com `failed` e `retry_safe=true` | Uma nova tentativa autorizada exige outro UUID e mantém o mesmo UUID do saque. |
+
+`GET /pix/history?limit=50&offset=0` lista até 500 itens por página. Cada `id`
+é o UUID da tentativa. O histórico mantém o estado `aprovado` para pagamentos
+concluídos. O diário nunca grava o PIN nem os tokens do provedor.
+
+Para conferir uma compra CashPix, envie `attempt_id`, `withdrawal_id` e
+`amount` a `POST /pix/payment-review`. A rota consulta o provedor sem executar
+outra compra. Só use a decisão quando `authoritative=true`. Se a compra não
+retornou um identificador de execução, a conferência automática pode ser
+impossível. Nesse caso, faça a conciliação com o provedor antes de tomar
+qualquer decisão sobre o saldo.
+
+## Exemplos
+
+As chamadas abaixo apenas consultam informações. Defina `API_URL` e
+`PIX_API_TOKEN` no ambiente local.
 
 ```bash
-# Pagar R$ 10,00 por CPF
-curl -X POST https://sua-api.railway.app/pix/key \
-  -H "Content-Type: application/json" \
-  -d '{"key_type": "CPF", "key_value": "55537568802", "amount": "10.00"}'
-
-# Verificar status dos tokens
-curl https://sua-api.railway.app/status
+curl -H "Authorization: Bearer $PIX_API_TOKEN" "$API_URL/status"
+curl -H "Authorization: Bearer $PIX_API_TOKEN" "$API_URL/pix/history?limit=10"
 ```
+
+Exemplo de corpo de `POST /pix/key` com uma chave fictícia. Use os cabeçalhos
+`Authorization: Bearer <token>`, `Content-Type: application/json` e
+`Idempotency-Key: <UUID da tentativa>`. Esta rota inicia uma transferência.
+
+```json
+{"key_type": "EMAIL", "key_value": "exemplo@example.org", "amount": "10.00"}
+```
+
+## Testes locais
+
+Em um ambiente virtual sem credenciais de produção, execute
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m unittest discover -s tests -v
+```
+
+Os testes de pagamento usam um diário temporário e simulam o provedor.
+Incluem concorrência, perda da resposta após o envio, revisão e reinício.
 
 ### Resposta do pagamento
 
@@ -71,6 +150,8 @@ não é exposto.
 {
   "success": true,
   "message": "Pix realizado com sucesso.",
+  "retry_safe": false,
+  "uncertain": false,
   "transaction": {
     "status": "completed",
     "amount": {
@@ -181,6 +262,11 @@ de o provedor aceitar o login.
 
 ## Segurança do serviço
 
-Os endpoints `/pix/*` e `/status*` exigem `Authorization: Bearer <PIX_API_TOKEN>`. Configure o mesmo valor forte e aleatório em `PIX_API_TOKEN` nos serviços Railway da API PIX e do Painel Admin. A API falha fechada (HTTP 503) se a variável da API estiver ausente; chamadas sem token válido são rejeitadas. `/health` permanece público para health checks.
+Os endpoints `/pix/*` e `/status*` exigem `Authorization: Bearer <token>`.
+Configure segredos fortes e distintos para cada cliente habilitado em
+`PIX_API_TOKEN` (CashPix), `COINPIX_PIX_API_TOKEN` e `PUPUIA_PIX_API_TOKEN`.
+Sem nenhum token configurado, a API retorna HTTP 503 nas rotas protegidas.
+O histórico e os identificadores de tentativa são separados por cliente.
+A revisão de saques exige o token CashPix. A rota `/health` permanece pública.
 
 Configure também `PIX_HMAC_SECRET` e `PIN_CODE` somente como variáveis privadas do serviço. Não use segredos que já tenham aparecido no repositório ou em seu histórico; revogue e substitua credenciais expostas.
