@@ -9,9 +9,10 @@ from fastapi.testclient import TestClient
 
 from app import core
 from main import app
+from tests.journal_case import JournalCase
 
 
-class ClientHeadersTest(unittest.TestCase):
+class ClientHeadersTest(JournalCase):
     def test_startup_sends_headers_from_the_working_capture(self):
         response = requests.Response()
         response.status_code = 200
@@ -76,7 +77,7 @@ class ClientHeadersTest(unittest.TestCase):
              patch.object(core, "execute_purchase") as purchase:
             result = TestClient(app).post(
                 "/pix/key",
-                headers={"Authorization": "Bearer test-service-token"},
+                headers={"Authorization": "Bearer test-service-token", "X-Request-ID": self.attempt},
                 json={"key_type": "EMAIL", "key_value": "person@example.com", "amount": "0.01"},
             )
         self.assertEqual(result.status_code, 503)
